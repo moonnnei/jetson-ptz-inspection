@@ -15,6 +15,7 @@ from references import digest, reference_plan
 from ring_coordinates import parameters
 from store import Store, now
 from teaching import Teaching, centered
+from image_orientation import ORIENTATIONS
 
 
 def scene_binding(state, map_id):
@@ -40,14 +41,17 @@ def coarse_pose(reference, projection):
     dy = (box[1]+box[3])/2.-reference['height']/2.
     # Explicitly an estimated pinhole direction, refined by fresh observations.
     pan = source['pan']-p['yaw_image_sign']*math.degrees(math.atan(dx/p['focal_pixels']))
-    tilt = source['tilt']-math.degrees(math.atan(dy/math.hypot(p['focal_pixels'], dx)))
+    vertical_sign=-1 if reference['orientation']=='rotate0_from_raw' else 1
+    tilt = source['tilt']-vertical_sign*math.degrees(math.atan(dy/math.hypot(p['focal_pixels'], dx)))
     return dict(pan=round(max(0.,min(350.,pan)),1),
                 tilt=round(max(0.,min(90.,tilt)),1), zoom=1.)
 
 
-def annotation_plan(state, map_id, anchor, instrument_id, attempt_id, profile='tracked_v3'):
-    if profile not in ('endpoint_v1','tracked_v2','tracked_v3'):
+def annotation_plan(state, map_id, anchor, instrument_id, attempt_id, profile='tracked_v3',batch=None):
+    if profile not in ('endpoint_v1','tracked_v2','tracked_v3','tracked_batch_v4'):
         raise ValueError('unknown bounded commissioning profile')
+    if (profile=='tracked_batch_v4') != (batch is not None):
+        raise ValueError('batch profile requires an explicit finite batch context')
     refs = reference_plan(state, map_id, state['revision'])
     selected = [t for t in refs['targets'] if t['instrument_id']==instrument_id]
     if len(selected)!=1:raise ValueError('one enabled annotated target is required')
@@ -55,7 +59,7 @@ def annotation_plan(state, map_id, anchor, instrument_id, attempt_id, profile='t
     projection = parameters(scene['overview']['ring_projection'])
     target = copy.deepcopy(selected[0])
     ref = target['references'][0]
-    if ref['source_kind']!='bounded_scan_capture' or ref['orientation']!='rotate180_from_raw':
+    if ref['source_kind']!='bounded_scan_capture' or ref['orientation'] not in ORIENTATIONS:
         raise ValueError('a posed, oriented source annotation is required')
     anchor, source = pose(anchor), pose(ref['source_pose'])
     coarse = coarse_pose(ref, projection)
@@ -75,17 +79,27 @@ def annotation_plan(state, map_id, anchor, instrument_id, attempt_id, profile='t
         zoom_limits=[1.,2.],max_transit_step_degrees=20.,max_servo_step_degrees=4.,
         proportional_gain=.7,center_tolerance=[.035,.04],max_center_iterations=3,
         max_appearance_step_degrees=4.,maximum_zoom_step=.3,
-        frame_margin=.02,budget_seconds=180 if profile=='tracked_v3' else 150,maximum_captures=40,
+        frame_margin=.02,budget_seconds=180 if profile in ('tracked_v3','tracked_batch_v4') else 150,maximum_captures=40,
         independent_revisit=True,old_template_is_acquisition_gate=False,
         manual_operation_policy='missed_target_boxes_only',
         return_on_success=True,return_after_failure=False,periodic_capture_enabled=False,
         execution_enabled=False,reading=None)
-    if profile=='tracked_v3':
+    if profile in ('tracked_v3','tracked_batch_v4'):
         result['validation_departure_strategy']='nearby_pose_then_saved_preset'
     elif profile=='endpoint_v1':
         result.pop('max_appearance_step_degrees')
         result.pop('maximum_zoom_step')
         result.update(budget_seconds=120,maximum_captures=22)
+    if batch is not None:
+        if (not isinstance(batch,dict) or set(batch)!={'id','anchor'} or
+                not isinstance(batch['id'],str) or not batch['id'].startswith('annotation-batch-') or len(batch['id'])>80):
+            raise ValueError('invalid annotation batch context')
+        batch=dict(id=batch['id'],anchor=pose(batch['anchor']))
+        result.update(batch=batch,return_on_success=False,transit_settle_policy='endpoint_only_v1',
+                      completion_policy='verified_target_then_batch_return',commissioning_profile='tracked_batch_v4')
+        for axis,upper in (('pan',350.),('tilt',90.)):
+            low,high=result[axis+'_limits']
+            result[axis+'_limits']=[max(0.,min(low,batch['anchor'][axis])),min(upper,max(high,batch['anchor'][axis]))]
     result['fingerprint']=digest(result)
     return result
 
@@ -97,10 +111,10 @@ def validate_annotation(plan,state):
     # reason to silently replace a prepared target or increase its envelope.
     snapshot=copy.deepcopy(state)
     snapshot['revision']=plan['revision']
-    profile=('tracked_v3' if plan.get('validation_departure_strategy') else
+    profile=plan.get('commissioning_profile') or ('tracked_v3' if plan.get('validation_departure_strategy') else
              'tracked_v2' if 'max_appearance_step_degrees' in plan else 'endpoint_v1')
     expected=annotation_plan(snapshot,plan['map_id'],plan['anchor'],
-                             plan['target']['instrument_id'],plan['attempt_id'],profile)
+                             plan['target']['instrument_id'],plan['attempt_id'],profile,plan.get('batch'))
     if expected!=plan:raise ValueError('annotation capture plan changed')
     return copy.deepcopy(plan)
 
@@ -135,7 +149,7 @@ class AnnotatedCapture(Teaching):
         self.check()
         ok,error=centered(match['bbox'],frame['width'],frame['height'],self.plan['center_tolerance'])
         frame.update(bbox=match['bbox'],centered=ok,center_error=error,match=match)
-        frame['quality']=self.io.quality(frame)
+        frame['quality']=self.measured('quality_check',self.io.quality,frame)
         self.check()
         self.reference=dict(image=frame['path'],sha256=frame['sha256'],bbox=frame['bbox'],
             width=frame['width'],height=frame['height'],source_pose=frame['pose'],
@@ -147,7 +161,7 @@ class AnnotatedCapture(Teaching):
 
     def observe(self,purpose):
         frame=self.capture(purpose)
-        match=self.io.locate(self.reference,frame)
+        match=self.measured('identity_match',self.io.locate,self.reference,frame)
         self.event('fresh_identity_check',frame=frame['path'],parent=self.reference['image'],result=match)
         if match['status']!='matched_reference':
             raise RuntimeError('target_uncertain:'+match['reason'])
@@ -157,7 +171,7 @@ class AnnotatedCapture(Teaching):
         # Always acquire and persist first. Old-template appearance may be
         # diagnostic, but cannot prevent the seed photograph from being taken.
         frame=self.capture('annotation_seed_new_image')
-        match=self.io.bootstrap(self.reference,frame)
+        match=self.measured('annotation_bootstrap',self.io.bootstrap,self.reference,frame)
         self.event('annotation_transfer',frame=frame['path'],result=match)
         if match['status']!='matched_reference':
             raise RuntimeError('annotation_seed_uncertain:'+match['reason'])
@@ -192,7 +206,7 @@ class AnnotatedCapture(Teaching):
                     (box[1]+box[3])/2.-frame['height']/2.]
             point=dict(frame['pose'])
             for axis,error,sign in (('pan',errors[0],self.plan['projection']['yaw_image_sign']),
-                                    ('tilt',errors[1],1.)):
+                                    ('tilt',errors[1],-1. if frame['orientation']=='rotate0_from_raw' else 1.)):
                 step=-sign*self.plan['proportional_gain']*math.degrees(math.atan(error/f))
                 step=max(-self.plan['max_servo_step_degrees'],min(self.plan['max_servo_step_degrees'],step))
                 low,high=self.plan[axis+'_limits']
@@ -283,12 +297,18 @@ class AnnotatedCapture(Teaching):
             checks=[self.observe('independent_revisit_1'),self.observe('independent_revisit_2')]
             if not all(inside_frame(f,self.plan['frame_margin']) for f in checks):
                 raise RuntimeError('independent_revisit_frame_edge')
-            evidence=self.io.evidence(checks[-1],self.root,self.plan['target']['instrument_id'])
+            evidence=self.measured('evidence_and_crop',self.io.evidence,checks[-1],self.root,self.plan['target']['instrument_id'])
             self.state.update(revisit_verified=True,preset_commissioned=True,
                 visit_pose=checks[-1]['pose'],evidence=evidence,matching_fresh_observations=2,
                 center_status='centered' if all(f['centered'] for f in checks) else 'reachable_with_residual',
                 frame_bounds_checked=True,physical_face_visibility='not_proven_by_bbox',reading=None)
-            self.return_home()
+            if self.plan['return_on_success']:
+                self.return_home()
+            else:
+                from ring_capture import close_pose
+                if not close_pose(self.io.position(),self.state['visit_pose']):
+                    raise RuntimeError('batch_continuation_pose_changed')
+                self.state.update(return_deferred_to_batch=True,batch_id=self.plan['batch']['id'])
             self.state.update(status='completed',restored_pose=self.io.position())
         except Exception as exc:
             self.state.update(status='stopped' if self.cancel.is_set() else 'failed',

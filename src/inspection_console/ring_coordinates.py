@@ -3,6 +3,7 @@
 The formulas invert the preview renderer. They do not correct physical axis
 tilt, parallax or lens distortion. A source image remains the review authority.
 """
+from image_orientation import ORIENTATIONS
 import math
 
 
@@ -19,7 +20,7 @@ def parameters(value):
     if type(f) not in (int,float) or not math.isfinite(f) or not value['source_width']*.1<=f<=value['source_width']*10:
         raise ValueError('invalid preview focal estimate')
     if type(value['yaw_image_sign']) is not int or value['yaw_image_sign'] not in (-1,1):raise ValueError('invalid yaw sign')
-    if value['source_orientation'] not in ('rotate180_from_raw','as_imported','raw_camera'):
+    if value['source_orientation'] not in ORIENTATIONS+('as_imported','raw_camera'):
         raise ValueError('unsupported source orientation')
     if value['version']==2:
         rows=value.get('row_tilts');h=value.get('row_height')

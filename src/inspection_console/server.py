@@ -9,7 +9,7 @@ from pathlib import Path
 import signal
 from socketserver import ThreadingMixIn
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit,parse_qs
 
 from planner import route, scan_grid
 from references import reference_plan
@@ -17,6 +17,7 @@ from capture_round import round_plan
 from overview_review import source_proposal
 from ring_coordinates import decorate_state
 from scheduler import Scheduler
+from reading_service import ReadingService
 from store import Conflict, Store
 from preview_proxy import PreviewProxy
 from first_capture import first_capture_plan
@@ -24,6 +25,7 @@ from first_capture_service import FirstCaptureService
 from annotation_service import AnnotationService
 from scene_initialization import SceneInitialization
 from manual_control import ManualControl
+from image_orientation import ImageOrientation,tag
 
 ROOT = Path(__file__).resolve().parent
 
@@ -52,10 +54,11 @@ class Server(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, store, allowed_hosts=None, preview_port=None, first_capture=None, patrol_adapter=None, annotations=None, initialization=None, manual=None):
+    def __init__(self, address, store, allowed_hosts=None, preview_port=None, first_capture=None, patrol_adapter=None, annotations=None, initialization=None, manual=None, readings=None):
         HTTPServer.__init__(self, address, Handler)
         self.store = store
-        self.engine = Scheduler(store,patrol_adapter)
+        self.readings = readings or ReadingService(store)
+        self.engine = Scheduler(store,patrol_adapter,on_result=self.readings.notify)
         self.preview = PreviewProxy(preview_port)
         self.first_capture = first_capture or FirstCaptureService(store)
         self.annotations=annotations or AnnotationService(store)
@@ -63,6 +66,7 @@ class Server(ThreadingMixIn, HTTPServer):
         self.operation_lock=threading.RLock()
         self.manual=manual or ManualControl()
         self.manual.check=self.manual_idle
+        self.orientation=ImageOrientation(store.root/'image-direction.json')
 
         self.token = os.urandom(32).hex()
         port = self.server_address[1]
@@ -70,14 +74,32 @@ class Server(ThreadingMixIn, HTTPServer):
         if address[0] != '0.0.0.0':
             names.add(address[0])
         self.hosts = {name + ':' + str(port) for name in names}
+        self.readings.start()
+
+    def live_state(self,state):
+        return dict(runtime=self.engine.status(),reading_runtime=self.readings.status(),
+            automatic_registration=self.annotations.status(state),
+            scene_initialization=self.initialization.status(state),
+            manual_control=dict(available=self.manual.camera is not None,active=self.manual.active(),
+                                stop_error=self.manual.stop_error))
 
     def manual_idle(self):
-        state=self.store.snapshot();a=self.annotations.status()
+        state=self.store.activity()
         runtime=self.engine.status()
-        if (state['schedule']['enabled'] or runtime.get('active_job') or runtime.get('stop_pending') or runtime.get('stop_error') or
-                self.initialization.status()['active'] or self.first_capture.status()['active'] or
-                a['active'] or (a['queued'] and not a['paused']) or a.get('stop_error')):
+        annotation_thread=self.annotations.thread
+        initialization_thread=self.initialization.thread
+        if (state['schedule_enabled'] or state['running_jobs'] or runtime.get('active_job') or runtime.get('stop_pending') or runtime.get('stop_error') or
+                state['initialization_active'] or initialization_thread is not None and initialization_thread.is_alive() or
+                self.first_capture.status()['active'] or annotation_thread is not None and annotation_thread.is_alive() or
+                (state['annotation_queued'] and not state['annotation_paused']) or self.annotations.stop_error or self.initialization.stop_error):
             raise Conflict('pause automatic work before manual PTZ control')
+
+    def automatic_pending(self):
+        state=self.store.activity()
+        return bool(state['schedule_enabled'] or state['running_jobs'] or state['initialization_active'] or
+            not state['annotation_paused'] and (state['annotation_queued'] or state['registration_requested']) or
+            self.engine.active_id or self.annotations.thread is not None and self.annotations.thread.is_alive() or
+            self.initialization.thread is not None and self.initialization.thread.is_alive())
 
 
 
@@ -97,7 +119,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if download:
             self.send_header('Content-Disposition', 'attachment; filename="' + download + '"')
         self.end_headers()
@@ -116,15 +138,21 @@ class Handler(BaseHTTPRequestHandler):
                 page = (ROOT / 'index.html').read_text(encoding='utf-8')
                 return self.respond(page.replace('__TOKEN__', self.server.token).encode('utf-8'),
                                     mime='text/html; charset=utf-8')
-            if path in ('/app.js', '/overview.js', '/live.js', '/first_capture.js', '/initialization.js', '/workbench.js', '/panorama_workbench.js', '/results_model.js', '/results_ui.js', '/results.css', '/style.css', '/workbench.css'):
+            if path in ('/app.js', '/overview.js', '/live.js', '/first_capture.js', '/initialization.js', '/workbench.js', '/panorama_workbench.js', '/results_model.js', '/results_ui.js', '/reading_ui.js', '/scene_delete.js', '/capture_modes.js', '/results.css', '/style.css', '/workbench.css'):
                 return self.respond((ROOT / path[1:]).read_bytes(),
                     mime='application/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8')
             if path in ('/vendor/openseadragon.min.js','/vendor/annotorious-openseadragon.js','/vendor/annotorious-openseadragon.css'):
                 return self.respond((ROOT/path[1:]).read_bytes(),mime='text/css; charset=utf-8' if path.endswith('.css') else 'application/javascript; charset=utf-8')
             if path == '/api/camera/status':
                 return self.respond(self.server.manual.status())
+            if path == '/api/camera/orientation':
+                return self.respond(dict(rotation=self.server.orientation.get(),supported=[0,180]))
+            if path == '/api/reading/status':
+                return self.respond(self.server.readings.status())
             if path == '/api/live/status':
-                return self.respond(self.server.preview.status())
+                status=self.server.preview.status()
+                status['rotation']=self.server.orientation.get()
+                return self.respond(status)
             if path == '/api/first-capture/status':
                 return self.respond(self.server.first_capture.status())
             if path == '/api/annotations/status':
@@ -133,15 +161,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(self.server.initialization.status())
             if path == '/live.mjpg':
                 return self.server.preview.stream(self)
+            if path.startswith('/api/maps/deleted/'):
+                import re
+                key=path[len('/api/maps/deleted/'):]
+                if not re.match(r'^deleted-scene-[a-f0-9]{16}$',key):raise ValueError('invalid archive id')
+                from scene_deletion import read_archive
+                return self.respond(read_archive(self.server.store,key),download=key+'.json')
             if path == '/live/detection.jpg':
                 try:return self.respond(self.server.preview.detection_image(),mime='image/jpeg')
                 except Exception:return self.respond(dict(error='检测画面暂时不可用'),503)
+            if path == '/api/updates':
+                query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+                if set(query)!={'revision'} or len(query['revision'])!=1:
+                    raise ValueError('one revision is required')
+                supplied=query['revision'][0]
+                if not supplied.isdigit() or len(supplied)>18:raise ValueError('invalid revision')
+                state=self.server.store.snapshot()
+                unchanged=state['revision']==int(supplied)
+                return self.respond(dict(revision=state['revision'],unchanged=unchanged,
+                    status=self.server.live_state(state) if unchanged else None))
+            if path == '/api/results/export':
+                query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+                if ('map_id' not in query or set(query)-{'map_id','job_id'} or
+                    any(len(v)!=1 or not v[0] or len(v[0])>128 for v in query.values())):
+                    return self.respond(dict(error='请选择场景和有效轮次'),400)
+                from result_export import export_results
+                try:data=export_results(self.server.store,query['map_id'][0],query.get('job_id',[None])[0])
+                except ValueError as exc:return self.respond(dict(error=str(exc)),400)
+                return self.respond(data,mime='application/zip',download='inspection-results.zip')
             if path in ('/api/state', '/api/export'):
                 state = self.server.store.snapshot(include_history=path.endswith('export'))
-                state['runtime'] = self.server.engine.status()
-                state['automatic_registration']=self.server.annotations.status()
-                state['scene_initialization']=self.server.initialization.status()
-                state['manual_control']=dict(available=self.server.manual.camera is not None,active=self.server.manual.active(),stop_error=self.server.manual.stop_error)
+                state.update(self.server.live_state(state))
                 state['capabilities'] = dict(review=True, scan_planning=True,
                     panoramic_stitching=False, imported_panorama_preview=True,
                     hardware_scan=self.server.initialization.backend is not None,
@@ -149,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                     periodic_capture=self.server.engine.adapter.mode=='software_preset_capture',
                     single_round_capture=self.server.engine.adapter.mode=='software_preset_capture',
                     automatic_registration=self.server.annotations.enabled,
-                    reading=False, revisit_reference_planning=True,
+                    reading=bool(self.server.readings.command), results_export=True,revisit_reference_planning=True,
                     first_capture_planning=True, first_capture_execution=self.server.first_capture.enabled)
                 if path=='/api/state':
                     from review_groups import decorate_review
@@ -205,8 +255,9 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             store, engine = self.server.store, self.server.engine
             first_capture = self.server.first_capture
-            registration=self.server.annotations.status()
-            initialization=self.server.initialization.status()
+            gate_state=store.snapshot()
+            registration=self.server.annotations.status(gate_state)
+            initialization=self.server.initialization.status(gate_state)
             if self.server.manual.stop_error and path not in ('/api/schedule/stop','/api/camera/stop'):
                 raise Conflict('manual STOP is unconfirmed')
             if self.server.manual.active() and path not in ('/api/camera/move','/api/camera/stop','/api/schedule/stop'):
@@ -227,9 +278,39 @@ class Handler(BaseHTTPRequestHandler):
             if (first_capture.status()['active'] and path not in
                     ('/api/first-capture/stop', '/api/schedule/stop') and not path.startswith('/api/plan/')):
                 raise Conflict('首次采集正在进行，请先停止任务再修改清单')
-            if path == '/api/camera/move':
-                self.fields(body,('revision','command'),('view_token','x','y','step'))
+            if path == '/api/camera/orientation':
+                self.fields(body,('revision','rotation'))
                 self.server.manual_idle()
+                if body['revision']!=store.snapshot()['revision']:raise Conflict('scene revision changed')
+                # Validate before persistence; do not rotate/rewrite old images.
+                selected=tag(body['rotation'])
+                self.server.orientation.save(body['rotation'])
+                self.server.manual.stop()  # expire old click tokens, idle: no motion
+                self.server.initialization.prepared=None
+                result=dict(rotation=body['rotation'],orientation=selected,
+                    historical_images_unchanged=True,rebuild_scene_required=True)
+            elif path == '/api/reading/correct':
+                self.fields(body,('revision','job_id','capture_id'),('value','unit','reset','phase_direction'))
+                self.server.manual_idle()
+                result=self.server.readings.repository.correct(body['revision'],body['job_id'],body['capture_id'],
+                    body.get('value'),body.get('unit'),body.get('reset',False),body.get('phase_direction'))
+            elif path == '/api/reading/config':
+                self.fields(body,('revision','enabled'),('engine',))
+                self.server.manual_idle()
+                result=self.server.readings.configure(body['revision'],body['enabled'],body.get('engine'))
+            elif path == '/api/reading/profile':
+                self.fields(body,('revision','instrument_id','job_id','capture_id','range_min','range_max','unit','zero_confirmed'),('enabled','range_source'))
+                self.server.manual_idle()
+                result=self.server.readings.repository.configure_profile(body['revision'],body['instrument_id'],body['job_id'],body['capture_id'],body['range_min'],body['range_max'],body['unit'],body['zero_confirmed'],body.get('enabled',True),body.get('range_source','operator'),body.get('gauge_profile'))
+            elif path == '/api/reading/run':
+                self.fields(body,('revision','job_id'))
+                if body['revision']!=store.snapshot()['revision']:raise Conflict('registry revision changed')
+                result=self.server.readings.run_existing(body['job_id'])
+            elif path == '/api/camera/move':
+                self.fields(body,('revision','command'),('view_token','x','y','step','image_rotation'))
+                self.server.manual_idle()
+                if body.get('image_rotation',180)!=self.server.orientation.get():
+                    raise Conflict('画面方向已变化，请等待当前画面更新后重新操作')
                 if body['command']=='center' and not self.server.preview.status()['available']:
                     raise Conflict('fresh live video is required for click-to-center')
                 result=self.server.manual.start(body['command'],body.get('view_token'),body.get('x'),body.get('y'),body.get('step',2.))
@@ -288,24 +369,40 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/annotations/resume':
                 self.fields(body,('revision',))
                 result=self.server.annotations.resume(body['revision'])
+            elif path == '/api/annotations/retry':
+                self.fields(body,('revision','map_id'),('queue_ids',))
+                self.server.manual_idle()
+                result=self.server.annotations.retry(body['revision'],body['map_id'],body.get('queue_ids'))
+            elif path == '/api/annotations/rebuild':
+                self.fields(body,('revision','instrument_id'))
+                self.server.manual_idle()
+                result=self.server.annotations.rebuild(body['revision'],body['instrument_id'])
             elif path == '/api/instruments/update':
                 self.fields(body, ('revision', 'id', 'name', 'enabled'))
                 result = store.update_instrument(body['revision'], body['id'], body['name'], body['enabled'])
             elif path == '/api/instruments/rename':
                 self.fields(body, ('revision', 'id', 'name'))
                 result = store.rename_instrument(body['revision'], body['id'], body['name'])
+            elif path in ('/api/maps/delete-preview','/api/maps/delete'):
+                from scene_deletion import plan_delete,delete
+                self.fields(body,('revision','map_id') if path.endswith('preview') else
+                    ('revision','map_id','confirm_map_id','fingerprint'))
+                self.server.manual_idle()
+                if self.server.manual.active():raise Conflict('wait for manual camera movement before deleting a scene')
+                result=(plan_delete(store,body['revision'],body['map_id']) if path.endswith('preview') else
+                    delete(store,body['revision'],body['map_id'],body['confirm_map_id'],body['fingerprint']))
             elif path == '/api/maps/invalidate':
                 self.fields(body, ('revision', 'map_id'))
                 result = store.invalidate(body['revision'], body['map_id'])
             elif path == '/api/schedule/configure':
-                self.fields(body, ('revision', 'map_id', 'interval_seconds'),('round_limit',))
-                result = store.configure_schedule(body['revision'], body['map_id'], body['interval_seconds'],body.get('round_limit'))
+                self.fields(body, ('revision', 'map_id', 'interval_seconds'),('round_limit','capture_mode'))
+                result = store.configure_schedule(body['revision'], body['map_id'], body['interval_seconds'],body.get('round_limit'),body.get('capture_mode','daily'))
             elif path == '/api/schedule/arm':
                 self.fields(body, ('revision',))
                 result = engine.arm(body['revision'])
             elif path == '/api/patrol/run-once':
-                self.fields(body,('revision','map_id'))
-                result=engine.run_once(body['revision'],body['map_id'])
+                self.fields(body,('revision','map_id'),('capture_mode',))
+                result=engine.run_once(body['revision'],body['map_id'],body.get('capture_mode','daily'))
             elif path in ('/api/schedule/stop','/api/camera/stop'):
                 self.fields(body, ('revision',))
                 result=dict(patrol=engine.stop(None))
@@ -399,6 +496,8 @@ def main():
             from capture_review_views import SnapshotCamera
             auth = json.load(sys.stdin)
             camera = SnapshotCamera(args.first_capture_camera, args.first_capture_user, auth.pop('password'))
+            image_direction=ImageOrientation(Path(args.first_capture_project_root)/'var/image-direction.json')
+            camera.image_rotation=image_direction.get
             if args.software_patrol:
                 from preset_patrol import SoftwarePresetAdapter
                 patrol_adapter=SoftwarePresetAdapter(store,camera,args.first_capture_project_root,
@@ -419,10 +518,21 @@ def main():
         if all(capture_args):
             from capture_review_views import motion_lease,check_other_services
             manual=ManualControl(camera,args.preview_focal_pixels,lease=motion_lease,check=check_other_services)
-        server = Server((args.host, args.port), store, args.allowed_host,args.preview_port,first_capture,patrol_adapter,annotations,initialization,manual)
+        reading_command=None
+        if all(capture_args):
+            reading_worker=Path(args.first_capture_project_root)/'tools'/'meter_reading'/'worker.py'
+            if reading_worker.is_file():reading_command=['python2',str(reading_worker),'--root',str(store.root),'--serve']
+            automatic_worker=reading_worker.with_name('auto_worker.py')
+            automatic_python=Path.home()/'inspection/runtimes/ocr-py38/bin/python3.8'
+            if automatic_python.is_file() and automatic_worker.is_file():
+                reading_command=[str(automatic_python),str(automatic_worker),'--root',str(store.root),'--serve']
+        readings=ReadingService(store,reading_command)
+        server = Server((args.host, args.port), store, args.allowed_host,args.preview_port,first_capture,patrol_adapter,annotations,initialization,manual,readings)
         # The manual callback also checks external services, and does not treat
         # its own worker as an overlapping automatic job.
         if manual:
+            server.orientation=image_direction
+            manual.rotation=image_direction.get
             def idle_check():
                 server.manual_idle();check_other_services()
             manual.check=idle_check
@@ -438,6 +548,7 @@ def main():
                 try:
                     with server.operation_lock:
                         if server.manual.active():continue
+                        if not server.automatic_pending():continue
                         server.initialization.tick()
                         server.annotations.tick()
                         if not server.initialization.status()['active']:server.engine.tick()
@@ -461,6 +572,7 @@ def main():
             server.initialization.close()
             server.first_capture.close()
             server.annotations.close()
+            server.readings.close()
             server.preview.close()
             if server.engine.active_id or server.store.snapshot()['schedule']['enabled']:
                 server.engine.stop()

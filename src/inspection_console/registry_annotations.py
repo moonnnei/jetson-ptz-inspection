@@ -23,14 +23,22 @@ def rebind_unchanged_presets(state,map_id,before):
     previous={t['instrument_id']:image_binding(t) for t in reference_plan(before,map_id,before['revision'])['targets']}
     current={t['instrument_id']:image_binding(t) for t in reference_plan(after,map_id,after['revision'])['targets']}
     rebound=[]
+    unchanged=set()
     for asset in state['instruments']:
         c=asset.get('commissioning');key=asset['id']
         if (asset['map_id']==map_id and asset['enabled'] and c and c['scene_binding']==old
                 and key in previous and previous[key]==current.get(key)):
+            unchanged.add(key)
             c['scene_binding']=fresh
             if fresh!=old:
                 c.setdefault('prior_collection_bindings',[]).append(old)
                 rebound.append(key)
+    # A display-name or unrelated collection-index edit does not change the
+    # already photographed region. Rebind only those same unchanged targets.
+    for entry in state.get('capture_view_references',[]):
+        if (entry['map_id']==map_id and entry['scene_binding']==old
+                and entry['instrument_id'] in unchanged):
+            entry['scene_binding']=fresh
     active=[a for a in state['instruments'] if a['map_id']==map_id and a['enabled']]
     Store.find(state,'maps',map_id)['motion_verified']=bool(active) and all(
         a['pose_status']=='verified' and a.get('commissioning',{}).get('scene_binding')==fresh for a in active)
@@ -71,7 +79,30 @@ def materialize(store,revision,queue_id):
         if state['schedule']['enabled']:raise ValueError('pause scheduling before commissioning')
         frame=Store.find(state,'frames',entry['frame_id'])
         if frame['sha256']!=entry['frame_sha256']:raise ValueError('queued source changed')
+        if entry.get('rebuild_instrument_id'):
+            asset=Store.find(state,'instruments',entry['rebuild_instrument_id'])
+            candidate=Store.find(state,'candidates',entry['candidate_id'])
+            if (asset['map_id']!=entry['map_id'] or asset['candidate_id']!=candidate['id']
+                    or candidate.get('instrument_id')!=asset['id'] or candidate['frame_id']!=frame['id']
+                    or candidate['bbox']!=entry['bbox'] or not asset['enabled']
+                    or asset['pose_status']!='verified'):
+                raise ValueError('重建档目标已变化，请刷新仪表清单')
+            entry.update(state='commissioning',instrument_id=asset['id'])
+            return dict(instrument_id=asset['id'],reused_identity=True,camera_motion_required=True)
         previous=copy.deepcopy(dict(state,revision=revision))
+        if entry.get('retry_instrument_id'):
+            asset=Store.find(state,'instruments',entry['retry_instrument_id'])
+            candidate=Store.find(state,'candidates',entry['candidate_id'])
+            if (asset['map_id']!=entry['map_id'] or candidate.get('instrument_id')!=asset['id']
+                    or asset['candidate_id']!=candidate['id'] or candidate['state']=='rejected'
+                    or asset['pose_status']=='verified' or candidate['bbox']!=entry['bbox']):
+                raise ValueError('retry target changed or is already verified')
+            asset.update(enabled=True,pose_status='unverified',visit_pose=None)
+            candidate['state']='automatic_proposal' if entry['origin']=='automatic' else 'human_labeled'
+            entry.update(state='commissioning',instrument_id=asset['id'])
+            rebound=rebind_unchanged_presets(state,entry['map_id'],previous)
+            return dict(instrument_id=asset['id'],reused_identity=True,
+                        rebound_unchanged_presets=rebound,camera_motion_required=True)
         # Same-source overlap can safely reuse an already verified identity.
         for asset in state['instruments']:
             c=Store.find(state,'candidates',asset['candidate_id'])
@@ -101,6 +132,80 @@ def materialize(store,revision,queue_id):
     return store.change(revision,'annotation_materialized',dict(queue_id=queue_id),apply)
 
 
+def queue_rebuild(store,revision,instrument_id):
+    """Revisit one registered instrument while its current preset remains valid."""
+    def apply(state):
+        asset=Store.find(state,'instruments',instrument_id)
+        scene=Store.editable(state,asset['map_id'])
+        if state['schedule']['enabled']:
+            raise ValueError('请先暂停周期巡检')
+        queue=state.setdefault('annotation_queue',[])
+        if any(q['state'] in ('queued','commissioning') for q in queue):
+            raise ValueError('请先完成或停止现有建档任务')
+        if not asset['enabled'] or asset['pose_status']!='verified' or not asset.get('commissioning'):
+            raise ValueError('请在仪表清单选择已启用且回访已验证的仪表')
+        candidate=Store.find(state,'candidates',asset['candidate_id'])
+        frame=Store.find(state,'frames',candidate['frame_id'])
+        if (candidate.get('instrument_id')!=instrument_id or candidate['map_id']!=asset['map_id']
+                or frame['map_id']!=asset['map_id'] or candidate['state'] in ('rejected','merged','auto_duplicate')
+                or not (scene.get('overview') or {}).get('ring_projection')):
+            raise ValueError('仪表缺少可用于自动建档的场景参考图')
+        key=identifier('annotation')
+        queue.append(dict(id=key,map_id=asset['map_id'],frame_id=frame['id'],
+            frame_sha256=frame['sha256'],bbox=copy.deepcopy(candidate['bbox']),
+            candidate_id=candidate['id'],origin=asset.get('acceptance_source','human'),
+            rebuild_instrument_id=instrument_id,state='queued',created_at=now()))
+        state['annotation_paused']=False
+        Store.pause(state,'single_instrument_rebuild_requested')
+        return dict(queued_id=key,instrument_id=instrument_id)
+    return store.change(revision,'annotation_rebuild_queued',dict(instrument_id=instrument_id),apply)
+
+
+def retry_failed(store,revision,map_id,queue_ids=None):
+    """Create fresh finite attempts, preserving identity and earlier failures."""
+    def apply(state):
+        Store.editable(state,map_id)
+        if state['schedule']['enabled']:raise ValueError('pause periodic capture before retrying')
+        queue=state.get('annotation_queue',[])
+        if any(q['state'] in ('queued','commissioning') for q in queue):
+            raise ValueError('finish or stop the existing registration queue first')
+        failed=[q for q in queue if q['map_id']==map_id and q['state'] in ('uncertain','interrupted')
+                and not q.get('superseded_by') and not q.get('rebuild_instrument_id')]
+        if queue_ids is not None:
+            if (not isinstance(queue_ids,list) or not 1<=len(queue_ids)<=40
+                    or len(set(queue_ids))!=len(queue_ids)
+                    or not set(queue_ids)<={q['id'] for q in failed}):
+                raise ValueError('select current failed attempts in this scene')
+            failed=[q for q in failed if q['id'] in queue_ids]
+        if not failed or len(failed)>40:raise ValueError('no finite failed targets to retry')
+        fresh=[]
+        for old in failed:
+            frame=Store.find(state,'frames',old['frame_id'])
+            if frame['sha256']!=old['frame_sha256']:raise ValueError('failed reference changed')
+            candidate=Store.find(state,'candidates',old['candidate_id']) if old.get('candidate_id') else None
+            if candidate and candidate['state'] in ('rejected','merged','auto_duplicate'):
+                raise ValueError('excluded or merged targets cannot be retried')
+            instrument=old.get('instrument_id')
+            if instrument:
+                asset=Store.find(state,'instruments',instrument)
+                if asset['pose_status']=='verified':raise ValueError('target is already verified')
+                if not candidate or candidate.get('instrument_id')!=instrument:
+                    raise ValueError('failed target identity changed')
+            key=identifier('annotation')
+            entry=dict(id=key,map_id=map_id,frame_id=old['frame_id'],frame_sha256=frame['sha256'],
+                       bbox=copy.deepcopy(candidate['bbox'] if candidate else old['bbox']),
+                       candidate_id=old.get('candidate_id'),origin=old['origin'],state='queued',
+                       created_at=now(),retry_of=old['id'],attempt_number=old.get('attempt_number',1)+1)
+            if instrument:entry['retry_instrument_id']=instrument
+            old['superseded_by']=key
+            fresh.append(entry)
+        queue.extend(fresh)
+        state['annotation_paused']=False
+        Store.pause(state,'failed_registration_retry_requested')
+        return dict(queued=[q['id'] for q in fresh],preserved_failed_attempts=True)
+    return store.change(revision,'annotation_retry',dict(map_id=map_id,queue_ids=queue_ids),apply)
+
+
 def finish_queue(store,revision,queue_id,status,job_id=None):
     if status not in ('completed','uncertain','duplicate'):raise ValueError('invalid finite annotation outcome')
     def apply(state):
@@ -108,7 +213,7 @@ def finish_queue(store,revision,queue_id,status,job_id=None):
         if entry['state']!='commissioning':raise ValueError('annotation is not being commissioned')
         previous=copy.deepcopy(dict(state,revision=revision))
         entry.update(state=status,finished_at=now(),job_id=job_id)
-        if status=='uncertain':
+        if status=='uncertain' and not entry.get('rebuild_instrument_id'):
             asset=Store.find(state,'instruments',entry['instrument_id'])
             asset.update(pose_status='uncertain',visit_pose=None)
             candidate=Store.find(state,'candidates',asset['candidate_id'])

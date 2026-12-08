@@ -47,7 +47,8 @@ class BoundedCapture:
 
     def stop(self):
         try:
-            self.io.stop()
+            action=getattr(self.io,'halt',self.io.stop) if self.cancel.is_set() else self.io.stop
+            action()
         except Exception:
             with self.lock:
                 self.stop_error = 'STOP_unconfirmed'
@@ -168,6 +169,15 @@ class ISAPIScanIO:
                 self.stop_error = False
             except Exception:
                 self.stop_error = True
+                raise
+
+    def halt(self):
+        with self.command_lock:
+            try:
+                getattr(self.camera,'halt',self.camera.stop)()
+                self.stop_error=False
+            except Exception:
+                self.stop_error=True
                 raise
 
     def move(self, target, cancel):

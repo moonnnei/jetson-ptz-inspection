@@ -90,7 +90,20 @@ def competing_peak(source, target, box, matrix, found_box):
                 compared_separate_location=bool(second > -2))
 
 
-def locate_saved_pose(source, target, box, source_pose, target_pose):
+def meter_features(image,box,padding=0.):
+    """AKAZE points on the meter, excluding background registration anchors."""
+    h,w=image.shape[:2];scale=min(1.,1200./max(w,h))
+    work=cv2.resize(image,(int(round(w*scale)),int(round(h*scale))))
+    sx,sy=work.shape[1]/float(w),work.shape[0]/float(h)
+    x,y,r,b=box;dx=(r-x)*padding;dy=(b-y)*padding
+    mask=np.zeros(work.shape[:2],np.uint8)
+    mask[max(0,int((y-dy)*sy)):min(work.shape[0],int(math.ceil((b+dy)*sy))),
+         max(0,int((x-dx)*sx)):min(work.shape[1],int(math.ceil((r+dx)*sx)))]=255
+    keys,descriptors=cv2.AKAZE_create(threshold=.0003).detectAndCompute(cv2.cvtColor(work,cv2.COLOR_BGR2GRAY),mask)
+    return keys,descriptors,np.diag([sx,sy,1.]),work.shape[:2]
+
+
+def locate_saved_pose(source, target, box, source_pose, target_pose,semantic_verifier=None):
     checked_image(source)
     checked_image(target)
     if source.shape != target.shape:
@@ -109,16 +122,50 @@ def locate_saved_pose(source, target, box, source_pose, target_pose):
     w, h = x2-x1, y2-y1
     if min(w, h) < 16 or max(w, h) > 2048:
         return uncertain('reference_size_outside_localizer_budget', pose_delta=delta)
-    margin = int(math.ceil(max(w, h)*MAX_LOCAL_SHIFT_FRACTION))
+    # Registration needs image context beyond the maximum permitted corner
+    # displacement. Using exactly that displacement as the crop margin can
+    # reject an otherwise valid near-limit match at an artificial ROI edge.
+    # The independent .25 corner-shift gate below remains unchanged.
+    margin = int(math.ceil(max(w, h)*(MAX_LOCAL_SHIFT_FRACTION+.15)))
     left, top = max(0, x1-margin), max(0, y1-margin)
     right, bottom = min(width, x2+margin), min(height, y2+margin)
     a, b = source[top:bottom, left:right], target[top:bottom, left:right]
     local_box = [box[i]-[left, top, left, top][i] for i in range(4)]
     registration = align(a, b)
     result = locate(a, b, local_box, registration)
+    if result['status']!='matched_reference' and result.get('reason') in ('local_appearance_rejected','scene_registration_rejected'):
+        previous=result
+        foreground=align(a,b,meter_features(a,local_box),meter_features(b,local_box,MAX_LOCAL_SHIFT_FRACTION))
+        foreground['feature_region']='meter_only'
+        alternative=locate(a,b,local_box,foreground)
+        if alternative['status']=='matched_reference' or foreground.get('accepted'):
+            registration,result=foreground,alternative
+            result['initial_registration_reason']=previous.get('reason')
+            result['registration_method']='masked_akaze'
     result.update(strategy=STRATEGY, search_roi=[left, top, right, bottom], pose_delta=delta)
+    semantic=False
     if result['status'] != 'matched_reference':
-        return result
+        if result.get('reason')!='local_appearance_rejected' or semantic_verifier is None:return result
+        masked=registration.get('feature_region')=='meter_only'
+        body_factor=(a.shape[0]*a.shape[1])/float(w*h)
+        source_cover=registration.get('source_feature_coverage',0)*body_factor
+        target_cover=registration.get('target_feature_coverage',0)*body_factor
+        result['identity_body_feature_coverage']=dict(source=source_cover,target=target_cover)
+        if (not registration.get('accepted') or registration.get('inliers',0)<(24 if masked else 32) or
+            registration.get('inlier_ratio',0)<(.65 if masked else .6) or
+            min(source_cover,target_cover)<.15 or
+            registration.get('median_error_work_pixels',999)>1.5):return result
+        local=np.array([[local_box[0],local_box[1]],[local_box[2],local_box[1]],
+                        [local_box[2],local_box[3]],[local_box[0],local_box[3]]],np.float64)
+        predicted=project(local,registration['matrix'])
+        displacement=np.max(np.abs(predicted-local)/[w,h])
+        ratio=float(cv2.contourArea(predicted.astype(np.float32),oriented=True))/(w*h)
+        if displacement>MAX_LOCAL_SHIFT_FRACTION or not .8<=ratio<=1.25:return result
+        full=predicted+[left,top];lo,hi=full.min(axis=0),full.max(axis=0)
+        evidence=semantic_verifier(box,[float(lo[0]),float(lo[1]),float(hi[0]),float(hi[1])])
+        result['semantic_identity']=evidence
+        if not evidence.get('accepted'):return result
+        semantic=True;result.update(status='matched_reference',quadrilateral=predicted.tolist())
     try:
         translate = np.array([[1., 0, left], [0, 1., top], [0, 0, 1.]])
         matrix = translate.dot(np.asarray(registration['matrix'])).dot(np.linalg.inv(translate))
@@ -141,7 +188,7 @@ def locate_saved_pose(source, target, box, source_pose, target_pose):
             return result
         low, high = full_quad.min(axis=0), full_quad.max(axis=0)
         result.update(bbox=[float(low[0]),float(low[1]),float(high[0]),float(high[1])],
-                      quadrilateral=full_quad.tolist(), reason='saved_pose_roi_and_appearance_match')
+                      quadrilateral=full_quad.tolist(), reason='saved_pose_geometric_and_scale_identity_match' if semantic else 'saved_pose_roi_and_appearance_match')
         return result
     except (ValueError, np.linalg.LinAlgError, cv2.error):
         result.update(status='uncertain', reason='invalid_fixed_revisit_projection',

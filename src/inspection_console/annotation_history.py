@@ -1,4 +1,5 @@
 """Audit/import automatic commissioning, preserving all earlier jobs and photos."""
+from image_orientation import ORIENTATIONS
 import copy
 import hashlib
 import json
@@ -10,7 +11,7 @@ from annotation_capture import validate_annotation
 from references import digest
 from planner import pose
 from ring_capture import close_pose
-from store import Store
+from store import Store,now
 
 
 def checked_frame(root,frame,store):
@@ -24,7 +25,7 @@ def checked_frame(root,frame,store):
     return saved
 
 
-def import_annotation_capture(store,directory,revision):
+def import_annotation_capture(store,directory,revision,rebuild_queue_id=None):
     root=Path(directory).resolve()
     path=root/'record.json'
     if path.is_symlink() or path.stat().st_size>5000000:raise ValueError('invalid annotation record')
@@ -41,9 +42,14 @@ def import_annotation_capture(store,directory,revision):
         error=record.get('error'),visit_pose_verified=False,elapsed_seconds=record['elapsed_seconds'],
         manual_review_required=False)
     if record['status']=='completed':
+        returned=close_pose(record['restored_pose'],plan['anchor'])
+        deferred=(plan.get('commissioning_profile')=='tracked_batch_v4' and plan.get('return_on_success') is False
+            and record.get('return_deferred_to_batch') is True
+            and record.get('batch_id')==plan.get('batch',{}).get('id')
+            and close_pose(record['restored_pose'],record.get('visit_pose',{})))
         if (not record.get('preset_commissioned') or not record.get('stop_confirmed')
                 or not record.get('revisit_verified') or not record.get('seed_basis')
-                or not close_pose(record['restored_pose'],plan['anchor'])):
+                or not (returned or deferred)):
             raise ValueError('commissioning lacks seed, revisit, return or STOP')
         departure=record.get('independent_departure_pose')
         if departure is None:
@@ -61,10 +67,10 @@ def import_annotation_capture(store,directory,revision):
         for f in checks:
             if (f.get('match',{}).get('status')!='matched_reference'
                     or not inside_frame(f,plan['frame_margin']) or not close_pose(f['pose'],visit)
-                    or f['orientation']!='rotate180_from_raw'):
+                    or f['orientation'] not in ORIENTATIONS):
                 raise ValueError('revisit identity, bounds, orientation or pose rejected')
             checked_frame(root,f,store)
-        automatic=plan['target']['references'][0]['selection']=='automatic_unverified_proposal'
+        automatic=plan['target']['references'][0]['selection'] in ('automatic_unverified_proposal','automatically_verified')
         if automatic and not all(f['match'].get('category_verified') is True and
                 f['match'].get('category_recheck',{}).get('accepted') is True for f in checks):
             raise ValueError('automatic proposal lacks two fresh semantic meter rechecks')
@@ -80,6 +86,7 @@ def import_annotation_capture(store,directory,revision):
             image_status='automatic_reference_after_independent_revisit',
             source_kind='annotation_commissioning',seed_basis=record['seed_basis'],
             categorical_verification_basis='two_fresh_NCNN_rechecks' if automatic else 'existing_human_annotation')
+        if deferred:result.update(return_deferred_to_batch=True,batch_id=record['batch_id'])
     elif record['captures']:
         frame=record['captures'][-1]
         saved=checked_frame(root,frame,store)
@@ -95,6 +102,13 @@ def import_annotation_capture(store,directory,revision):
         Store.editable(current,plan['map_id'])
         validate_annotation(plan,dict(current,revision=revision))
         if any(j['id']==key for j in current['jobs']):raise ValueError('annotation record already imported')
+        if rebuild_queue_id is not None:
+            entry=Store.find(current,'annotation_queue',rebuild_queue_id)
+            if (entry['state']!='commissioning' or entry['map_id']!=plan['map_id']
+                    or entry.get('rebuild_instrument_id')!=instrument):
+                raise ValueError('single instrument rebuild is no longer active')
+            entry.update(state='completed' if result['status']=='preset_commissioned' else 'uncertain',
+                         finished_at=now(),job_id=key)
         before=copy.deepcopy(dict(current,revision=revision))
         current['jobs'].append(job)
         if result['status']=='preset_commissioned':

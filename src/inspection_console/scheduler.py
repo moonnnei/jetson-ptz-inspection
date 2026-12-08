@@ -23,9 +23,10 @@ class NoHardware:
 
 
 class Scheduler:
-    def __init__(self, store, adapter=None, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, store, adapter=None, clock=time.time, monotonic=time.monotonic, on_result=None):
         self.store = store
         self.adapter = adapter or NoHardware()
+        self.on_result = on_result
         self.clock = clock
         self.monotonic = monotonic
         self.lock = threading.RLock()
@@ -73,8 +74,10 @@ class Scheduler:
                     batch_id=identifier('batch'),completed_rounds=0,attempted_rounds=0,armed_at=now())
             return self.store.change(revision, 'schedule_arm', {}, apply)
 
-    def run_once(self,revision,map_id):
+    def run_once(self,revision,map_id,capture_mode='daily'):
         """One bounded patrol, without implicitly enabling a recurring timer."""
+        from shared_views import MODES
+        if capture_mode not in MODES:raise ValueError('unsupported capture mode')
         with self.lock:
             if (not self.adapter.ready() or self.stop_error or self.stopping
                     or self.worker is not None and self.worker.is_alive()):
@@ -93,7 +96,7 @@ class Scheduler:
                 if any(j['status']=='running' for j in s['jobs']):raise Conflict('inspection is active')
                 s['jobs'].append(dict(id=key,map_id=map_id,status='running',mode=self.adapter.mode,
                     started_at=now(),results=[],route=[a['id'] for a in targets],error=None,
-                    execution='single_round_no_periodic_timer'))
+                    execution='single_round_no_periodic_timer',capture_mode=capture_mode))
                 s['jobs']=s['jobs'][-80:]
                 s['schedule'].update(enabled=False,state='running_once',next_due_at=None)
             self.store.change(revision,'inspection_start_once',dict(id=key,map_id=map_id),start)
@@ -168,7 +171,7 @@ class Scheduler:
                         route=[a['id'] for a in targets], error=None,
                         schedule_batch_id=schedule.get('batch_id'),
                         schedule_round_index=schedule.get('attempted_rounds',0)+1,
-                        schedule_round_limit=schedule.get('round_limit')))
+                        schedule_round_limit=schedule.get('round_limit'),capture_mode=schedule.get('capture_mode','daily')))
                     s['jobs'] = s['jobs'][-80:]
                     s['schedule'].update(state='running', next_due_at=None,
                         attempted_rounds=schedule.get('attempted_rounds',0)+1)
@@ -219,6 +222,11 @@ class Scheduler:
                     self.store.find(s, 'jobs', key)['results'].append(result)
                 self.store.change(None, 'inspection_result', dict(id=key, instrument_id=asset['id'],
                                    status=result['status']), save)
+                # A consumer may only enqueue image-only work here. Its failure
+                # must never stop the independent camera/capture workflow.
+                if self.on_result:
+                    try:self.on_result(key, result)
+                    except Exception:pass
                 if result['status'] != 'captured':
                     result_state = 'completed_with_errors'
             if cancel.is_set():

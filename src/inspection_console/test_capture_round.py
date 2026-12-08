@@ -77,6 +77,38 @@ class FakeRoundIO:
 
 
 class CaptureRoundTests(RoundFixture):
+    def test_transient_identity_retry_requires_two_new_matches_and_is_bounded(self):
+        self.plan.update(speed_profile='balanced_v1',maximum_quality_retries=2)
+        io=FakeRoundIO(self.plan,self.raw);original=io.locate;seen=[];waits=[]
+        def transient(reference,frame):
+            seen.append(frame['path'])
+            if len(seen)==1:return dict(status='uncertain',reason='scene_registration_rejected')
+            return original(reference,frame)
+        io.locate=transient;io.quality_retry=lambda cancel:waits.append(True)
+        result=self.run_round(io)
+        self.assertEqual(result['status'],'completed');self.assertEqual(len(waits),1)
+        self.assertEqual(len(result['captures']),5)
+        self.assertTrue(all(r['matching_fresh_observations']==2 for r in result['results']))
+
+    def test_persistent_identity_failure_is_not_retried_indefinitely(self):
+        self.plan.update(speed_profile='balanced_v1',maximum_quality_retries=2)
+        io=FakeRoundIO(self.plan,self.raw);waits=[]
+        io.quality_retry=lambda cancel:waits.append(True)
+        io.locate=lambda ref,frame:dict(status='uncertain',reason='local_appearance_rejected')
+        result=self.run_round(io)
+        self.assertEqual(result['status'],'completed_with_errors')
+        self.assertEqual(len(result['captures']),4);self.assertEqual(len(waits),2)
+        self.assertTrue(all(r['status']=='uncertain' for r in result['results']))
+
+    def test_ambiguous_identity_is_never_retried(self):
+        self.plan.update(speed_profile='balanced_v1',maximum_quality_retries=2)
+        io=FakeRoundIO(self.plan,self.raw)
+        io.quality_retry=lambda cancel:self.fail('ambiguity must not retry')
+        io.locate=lambda ref,frame:dict(status='uncertain',reason='repeated_appearance_ambiguous')
+        result=self.run_round(io)
+        self.assertEqual(result['status'],'completed_with_errors')
+        self.assertEqual(len(result['captures']),2)
+
     def test_automatic_order_is_separate_from_verified_pose_planner(self):
         self.assertEqual([t['id'] for t in self.plan['stops']],['M0002','M0001'])
         self.assertTrue(self.plan['ready_for_trial'])
@@ -147,6 +179,7 @@ class CaptureRoundTests(RoundFixture):
     def test_actual_IO_guard_rejects_review_changes_before_hardware_access(self):
         io=object.__new__(CaptureRoundIO)
         io.round_plan=self.plan;io.state=self.state;io.hard_stop_failed=False;io.interlocks=None
+        io.camera=object();io.plan=self.plan;io.references=self.plan['confirmed_references']
         io.guard(threading.Event())
         self.review(0,'reject')
         with self.assertRaises((ValueError,Conflict)):io.guard(threading.Event())

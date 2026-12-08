@@ -22,12 +22,13 @@ const state={schedule:{enabled:false,map_id:null,interval_seconds:300},
   capabilities:{automatic_registration:true},
   automatic_registration:{available:true,active:false,queued:0,paused:false,uncertain:0,duplicates:0,automatic_model_recheck:true}};
 const calls=[];
-const context={state,mapId:'scene',$:id=>nodes.get(id),map:()=>({id:'scene',status:'review'}),
-  el:(tag,text)=>({tag,text}),document:{activeElement:null,querySelector:()=>new Element(),
+const messages=[];
+const context={busy:false,scheduleDraft:{mapId:null,dirty:false},window:{},toast:(...a)=>messages.push(a),state,mapId:'scene',$:id=>nodes.get(id),map:()=>({id:'scene',status:'review'}),
+  el:(tag,text)=>({tag,text}),document:{body:{setAttribute(){},removeAttribute(){}},activeElement:null,querySelector:()=>new Element(),
     querySelectorAll:()=>[new Element(),new Element(),new Element(),new Element()]},
   act:(...args)=>calls.push(args)};
 vm.createContext(context);
-vm.runInContext(source.slice(source.indexOf('function renderSchedule()'),source.indexOf('function renderHistory()')),context);
+vm.runInContext(source.slice(source.indexOf('function scheduleSignature()'),source.indexOf('function renderHistory()')),context);
 const render=()=>vm.runInContext('renderSchedule()',context);
 render();assert.strictEqual(nodes.get('run-once').disabled,false);
 assert.strictEqual(nodes.get('arm').disabled,true,'Unconfigured period must stay unavailable');
@@ -46,10 +47,30 @@ vm.runInContext(clickLine,context);nodes.get('run-once').listeners.click();
 assert.strictEqual(calls[0][0],'/api/patrol/run-once');
 assert.strictEqual(calls[0][1].map_id,'scene');
 assert(!calls.some(c=>c[0]==='/api/schedule/arm'),'One-shot must not arm periodic capture');
-const formLine=source.split('\n').find(s=>s.includes("$('schedule-form').addEventListener('submit'"));
-vm.runInContext(formLine,context);nodes.get('interval').value='60';nodes.get('round-limit').value='5';
-nodes.get('schedule-form').listeners.submit({preventDefault(){}});
-assert.strictEqual(calls.at(-1)[1].round_limit,5);
-nodes.get('round-limit').value='';nodes.get('schedule-form').listeners.submit({preventDefault(){}});
-assert.strictEqual(calls.at(-1)[1].round_limit,null);
-console.log('Patrol UI contracts passed: readiness, STOP, bounded progress, rearm prevention, round-limit configuration, one-shot endpoint; no browser rendering claimed.');
+(async()=>{
+  state.instruments[0].pose_status='verified';state.schedule.map_id='scene';state.revision=9;
+  context.request=async(url,payload)=>{calls.push([url,payload]);if(url==='/api/state')return state;
+    if(url==='/api/schedule/configure'){Object.assign(state.schedule,payload,{enabled:false});state.revision++;return {};}
+    throw Error(url);};context.load=async()=>render();
+  nodes.get('interval').value='12';vm.runInContext('markScheduleDraft()',context);
+  nodes.get('round-mode').value='unlimited';vm.runInContext('markScheduleDraft()',context);
+  render();assert.equal(nodes.get('interval').value,'12','polling after blur must preserve edits');
+  assert(nodes.get('round-limit-field').hidden);
+  const formLine=source.split('\n').find(s=>s.includes("$('schedule-form').addEventListener('submit'"));
+  vm.runInContext(formLine,context);const submit=()=>nodes.get('schedule-form').listeners.submit({preventDefault(){}});
+  await submit();let saved=calls.filter(c=>c[0]==='/api/schedule/configure').at(-1)[1];
+  assert.equal(saved.interval_seconds,12);assert.equal(saved.round_limit,null);assert.equal(saved.revision,9);
+  assert.equal(state.schedule.enabled,false,'saving must never arm motion');
+  assert.equal(context.scheduleDraft.dirty,false);
+  nodes.get('interval').value='0';nodes.get('round-mode').value='limited';nodes.get('round-limit').value='3';
+  vm.runInContext('markScheduleDraft()',context);await submit();saved=calls.filter(c=>c[0]==='/api/schedule/configure').at(-1)[1];
+  assert.equal(saved.interval_seconds,0);assert.equal(saved.round_limit,3);
+  const count=calls.length;nodes.get('interval').value='-1';await submit();assert.equal(calls.length,count);
+  nodes.get('interval').value='8';vm.runInContext('markScheduleDraft()',context);
+  context.request=async(url)=>{if(url==='/api/state')return state;throw Error('保存失败');};
+  await submit();render();assert.equal(nodes.get('interval').value,'8');assert(context.scheduleDraft.dirty);
+  state.runtime.active_job='active';render();assert(nodes.get('schedule-save').disabled);state.runtime.active_job=null;
+  context.mapId='new-scene';render();assert.equal(nodes.get('interval').value,String(state.schedule.interval_seconds));
+  assert(!calls.some(c=>c[0]==='/api/schedule/arm'));
+  console.log('Patrol UI passed: existing motion readiness, finite/infinite count, zero delay, dirty draft polling, fresh revision save, failed-save retention, scene switch and no auto-arm.');
+})().catch(error=>{console.error(error);process.exitCode=1;});

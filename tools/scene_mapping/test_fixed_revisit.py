@@ -48,6 +48,21 @@ class FixedRevisitTests(unittest.TestCase):
             self.assertEqual(result['reason'], 'saved_capture_pose_not_restored')
             self.assertIsNone(result['bbox'])
 
+    def test_near_limit_shift_is_not_confused_with_full_image_edge(self):
+        # 49 px is inside the 25% bound for this 200 px wide target.
+        matrix = np.array([[1.,0,49], [0,1.,0], [0,0,1.]])
+        image = cv2.warpPerspective(self.source,matrix,(1000,800))
+        result = self.locate(image)
+        self.assertEqual(result['status'],'matched_reference',result)
+        self.assertLess(np.max(np.abs(np.asarray(result['bbox'])-[449,280,649,500])),2)
+
+    def test_extra_registration_context_does_not_expand_allowed_motion(self):
+        matrix = np.array([[1.,0,61], [0,1.,0], [0,0,1.]])
+        image = cv2.warpPerspective(self.source,matrix,(1000,800))
+        result = self.locate(image)
+        self.assertEqual(result['status'],'uncertain',result)
+        self.assertIsNone(result['bbox'])
+
     def test_invalid_or_missing_pose_does_not_enter_roi_mode(self):
         for reference in ({}, dict(self.pose,pan=float('nan')), dict(self.pose,zoom=True)):
             with self.assertRaises(ValueError):

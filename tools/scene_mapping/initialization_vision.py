@@ -45,7 +45,10 @@ def crops(image):
     for y in (0,h-th):
         for x in (0,w-tw):
             boxes.append(dict(box=[x,y,x+tw,y+th],source='overlap_tile'))
-    for p in propose(image,6)['proposals']:
+    # Discovery values recall: six rectangles can be exhausted by a poster or
+    # another high-ranked object before all of a six-meter panel are considered.
+    # These are hypotheses; commissioning still performs independent checks.
+    for p in propose(image,12)['proposals']:
         boxes.append(dict(box=p['crop'],source='shape_'+p['id']))
     unique = []
     for item in boxes:
@@ -58,9 +61,9 @@ def main(request):
     action=request['action']
     if action=='prepare':
         image=read(request['source'])
-        if request['orientation']!='rotate180_from_raw':
+        if request['orientation'] not in ('rotate180_from_raw','rotate0_from_raw'):
             raise ValueError('unsupported initialization orientation')
-        image=cv2.flip(image,-1)
+        if request['orientation']=='rotate180_from_raw':image=cv2.flip(image,-1)
         normalized=os.path.join(request['output'],'source.jpg')
         digest=write(normalized,image)
         boxes=crops(image)
@@ -69,7 +72,7 @@ def main(request):
             item['path']='crop-%02d.jpg'%index
             write(os.path.join(request['output'],item['path']),image[y:b,x:r])
         return dict(width=image.shape[1],height=image.shape[0],path='source.jpg',
-                    sha256=digest,crops=boxes,orientation='rotate180_from_raw')
+                    sha256=digest,crops=boxes,orientation=request['orientation'])
     if action=='crop':
         image=read(request['source']);x,y,r,b=request['bbox']
         if not (0<=x<r<=image.shape[1] and 0<=y<b<=image.shape[0]):
@@ -115,7 +118,7 @@ def main(request):
         projection=dict(version=1,projection='angle_assisted_cylindrical',
             width=canvas.shape[1],height=canvas.shape[0],source_width=images[0].shape[1],
             source_height=images[0].shape[0],focal_pixels=focal,yaw_image_sign=sign,
-            source_orientation='rotate180_from_raw',calibration_validated=False)
+            source_orientation=frames[0]['orientation'],calibration_validated=False)
         if len(tilts)>1:projection.update(version=2,row_tilts=tilts,row_height=parts[0].shape[0])
         return dict(sha256=digest,projection=projection,report=report,
                     focal_estimation=estimate,adjacent_edges=edges)

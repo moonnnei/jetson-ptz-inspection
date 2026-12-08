@@ -4,21 +4,13 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![历史演示](https://img.shields.io/badge/demo-v0.5.0-orange.svg)](https://github.com/moonnnei/jetson-ptz-inspection/releases/tag/v0.5.0-demo)
 
-[English](README.en.md) · [文档](docs/README.md) · [部署实战](docs/TX2_YOLO_PTZ_TUTORIAL.md) · [场景初始化](docs/SCENE_INITIALIZATION.md) · [自动建档](docs/AUTOMATIC_REGISTRATION.md) · [软件预置位巡检](docs/SOFTWARE_PRESET_PATROL.md) · [路线图](docs/ROADMAP.md)
+[English](README.en.md) · [文档索引](docs/README.md) · [TX2 设备设置](docs/DEVICE_SETUP.md) · [自动读数](docs/AUTOMATIC_METER_READING.md)
 
-**冻结版本：[`freeze-2026-10-24`](https://github.com/moonnnei/jetson-ptz-inspection/releases/tag/freeze-2026-10-24)**。本版交付固定机位的仪表图像巡检与采集看板，读数和超分尚未接入。功能范围、复现入口、已有实验和恢复边界见[冻结说明](docs/FROZEN_BASELINE_2026-10-24.md)。
+基于 Jetson TX2 和海康云台相机的固定机位仪表巡检系统，通过局域网网页操作。TX2 完成环视建图、YOLO11n 单类表盘检测、软件预置位建档、停稳抓图、异步读数和本地归档。相机提供 RTSP 预览、高清照片和 ISAPI 云台控制。
 
-新增[有限轮次与执行统计](docs/BOUNDED_PERIODIC.md)：可设置运行 N 轮后由 TX2 自动停止，网页显示批次进度、单轮耗时、新拍图及质量拒绝数量。
-
-新增[巡检工作台修订](docs/WORKBENCH_2026-10-24.md)：限定范围扫描、持续实时监看、最新手动指令优先、扫描进度与停止返回；全景接入 OpenSeadragon 与 Annotorious，候选后台归组，默认保留，只需排除误检和画框补漏。
-
-新增[仪表采集看板](docs/RESULT_GALLERY.md)：固定位置的仪表图墙，当前轮次逐卡更新，旧图注明来源后补位；点击放大、缩放拖动、按轮浏览与四轮对比，支持带名称/时间的原像素裁剪图下载与仪表自命名。建图与云台控制在单独入口，超分不在当前流程中。
-
-[场景档案](docs/SCENE_ARCHIVE.md)保留新建前的全景、仪表与采集记录，支持独立查看各场景历史，并记住刷新前选中的场景。
-
-面向固定机位、分散仪表的 Jetson TX2 云台图像巡检工程。海康相机提供 RTSP 视频、高清抓图和 ISAPI 运动控制；TX2 运行模型、环视初始化、建档队列、逐表采集和网页服务，PC 用于训练、模型导出与独立实验。
-
-当前目标是**自动建立采集位置并周期留图**。扫描后先显示全景和归组后的疑似仪表，默认保留；人工只需排除误检和补画漏检框。随后系统根据来源位置拍新图，在有限邻域内寻找、构图、放大、择优，离开后重新回访验证，保存软件预置位。不要求逐表选图或手工输入云台角度。数值读数不在本阶段，`reading` 保持 `null`。
+- **建档**。网页按指定范围扫描。操作者复审候选、补画漏检并命名。系统在有限邻域内补拍、择优，再通过离位回访验证预置位。 [场景初始化](docs/SCENE_INITIALIZATION.md) · [自动建档](docs/AUTOMATIC_REGISTRATION.md)
+- **巡检**。支持单轮、有限轮次和周期运行。云台停稳后抓图，再核对身份与画质。相邻表可共享一次合格抓图。 [软件预置位巡检](docs/SOFTWARE_PRESET_PATROL.md) · [有限轮次](docs/BOUNDED_PERIODIC.md)
+- **读数与归档**。支持正向单扇形 A/V 方表，以及试验性圆盘压力表、温度表和 6L2 功率因数表。网页显示原像素盘面、拍摄时间和试读值，支持人工修正和照片、读数联合导出。新表型目前完成离线检查，TX2 现场试测待完成。 [自动读数指南](docs/AUTOMATIC_METER_READING.md) · [结果导出](docs/巡检配置与结果导出.md)
 
 ## 冻结能力与此前实机结果
 
@@ -48,7 +40,9 @@ flowchart TD
     E --> F[离开后独立回访、模型复检和身份去重]
     F --> G[保存软件预置位与新参考]
     G --> H[最近邻排序、逐表抓图和身份核对]
-    H --> I[网页照片与审计记录]
+    H --> I[原图、盘面裁剪与审计记录]
+    I --> O[异步 OCR 刻度与当前指针试读]
+    O --> P[当前轮次、历史轮次与数值修正]
     H --> J[可选固定延迟周期]
     K[RTSP 最新帧] --> L[网页实时监看]
 ```
@@ -89,11 +83,13 @@ python scripts/import_review.py var/private-import/manifest.json
 
 | 目录 | 内容 |
 | --- | --- |
-| `src/inspection_console/` | 场景档案、自动建档、去重、软件预置位巡检、调度器及测试 |
+| `src/device_setup/` | 8780 设备配置及本地服务启停 |
+| `src/inspection_console/` | 8775 巡检工作台、建档、调度和结果归档 |
 | `src/meter_runtime/` | 单类 YOLO11n NCNN C++ 推理程序与独立 CMake 入口 |
 | `src/inspection_demo/` | 历史人体替代仪表的巡检演示 |
 | `src/person_tracker/` | 共享 RTSP、ISAPI、通用检测与独立跟随实验 |
 | `tools/scene_mapping/` | 配准、环视投影、候选发现和来源/新图匹配；板端兼容图像子进程 |
+| `tools/meter_reading/` | 隔离 OCR worker、表盘几何、指针读数与验证 |
 | `tools/model_export/` | 可信本地权重加载、PC 导出与一致性检查 |
 | `models/yolo26n/` | 历史通用转换模型、来源、契约和哈希 |
 | `scripts/`, `config/`, `docs/` | 构建/检查/导入、无密码示例、操作与实验记录 |

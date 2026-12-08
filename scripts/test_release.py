@@ -76,6 +76,20 @@ class ReleaseGuardTests(unittest.TestCase):
             self.assertTrue(any('username is not a placeholder' in e for e in errors))
             self.assertTrue(any('Credentials in example URL' in e for e in errors))
 
+    def test_device_runtime_example_has_no_camera_username_or_credential_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.make_tree(root)
+            config = {key: '/deployment/example' for key in ('project_root', 'console_config_path',
+                'detector_root', 'preview_script', 'data', 'console_root', 'settings_path')}
+            config.update(console_port=8775, preview_port=8774)
+            path = root / 'config' / 'device_setup.runtime.example.json'
+            path.write_text(json.dumps(config), encoding='utf-8')
+            self.assertEqual(audit(root), [])
+            config['password'] = 'test-only'
+            path.write_text(json.dumps(config), encoding='utf-8')
+            self.assertTrue(any('Credential field' in e for e in audit(root)))
+
 
 if __name__ == '__main__':
     unittest.main()

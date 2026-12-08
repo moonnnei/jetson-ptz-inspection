@@ -3,6 +3,7 @@
 No training, calibration, registry mutation or periodic execution occurs here.
 The caller owns the shared hardware lease and explicit saved-plan execution.
 """
+from image_orientation import ORIENTATIONS
 import copy
 import math
 import os
@@ -56,12 +57,12 @@ def photo_reference(state, asset):
                     result.get('status')=='first_capture_reference_ready' and
                     result.get('independent_revisit_checked') is True and
                     result.get('reference_observations')==2 and
-                    result.get('orientation')=='rotate180_from_raw'):
+                    result.get('orientation') in ORIENTATIONS):
                 source_pose=pose(result['pose'])
                 image=result['image'];sha=result['image_sha256']
                 if image!=sha+'.jpg' and image!=sha+'.png':raise ValueError('invalid first capture reference name')
                 ref=dict(image=image,sha256=sha,width=2560,height=1440,
-                    bbox=bbox(result['bbox'],2560,1440),orientation='rotate180_from_raw',
+                    bbox=bbox(result['bbox'],2560,1440),orientation=result['orientation'],
                     source_pose=source_pose,source_kind='first_capture_batch',
                     selection='first_capture_appearance_and_center_checked')
                 return dict(id=asset['id'],name=asset['name'],pose=source_pose,reference=ref,
@@ -153,7 +154,9 @@ class CaptureRound:
             self.cancel.set();raise RuntimeError('capture_round_cancelled_timed_out_or_STOP_failed')
 
     def stop(self):
-        try:self.io.stop()
+        try:
+            action=getattr(self.io,'halt',self.io.stop) if self.cancel.is_set() else self.io.stop
+            action()
         except Exception:
             self.stop_failed=True;self.cancel.set();raise RuntimeError('STOP_unconfirmed')
 
@@ -176,30 +179,41 @@ class CaptureRound:
             value=self.state.setdefault('phase_timings',{}).setdefault(phase,dict(seconds=0.,calls=0))
             value['seconds']+=time.monotonic()-started;value['calls']+=1
 
-    def move(self,target,phase):
-        self.check();self.measured('move_and_settle',self.io.move,pose(target),self.cancel);self.check()
-        self.event('move',phase=phase,actual=self.io.position())
+    def move(self,target,phase,transit=False):
+        action=self.io.move
+        if transit and self.plan.get('transit_settle_policy')=='endpoint_only_v1':
+            action=getattr(self.io,'move_transit',action)
+        started=time.monotonic()
+        self.check();self.measured('move_and_settle',action,pose(target),self.cancel);self.check()
+        self.event('move',phase=phase,actual=self.io.position(),transit=bool(transit),
+                   elapsed_seconds=time.monotonic()-started)
 
     def travel(self,target,phase):
         start=self.io.position();target=pose(target)
-        count=max(1,int(math.ceil(max(abs(target[k]-start[k]) for k in ('pan','tilt'))/self.plan['max_transit_step_degrees'])))
+        fast=self.plan.get('transit_settle_policy')=='endpoint_only_v1'
+        step=min(19.5,self.plan['max_transit_step_degrees']) if fast else self.plan['max_transit_step_degrees']
+        count=max(1,int(math.ceil(max(abs(target[k]-start[k]) for k in ('pan','tilt'))/step)))
         for i in range(1,count+1):
             point=dict(target,**{k:round(start[k]+(target[k]-start[k])*i/count,1) for k in ('pan','tilt')})
+            if fast and i<count:point['zoom']=start['zoom']
             if any(abs(point[k]-self.io.position()[k])>.051 for k in ('pan','tilt','zoom')):
-                self.move(point,phase)
+                self.move(point,phase,transit=fast and i<count)
 
     def visit(self,target):
         self.state['active_target']=target['id'];self.persist()
         current=self.io.position()
         same_position=all(abs(current[k]-target['pose'][k])<=.15 for k in ('pan','tilt'))
         if not same_position:
-            if current['zoom']!=1.:self.move(dict(current,zoom=1.),'wide_before_transit')
-            self.travel(dict(target['pose'],zoom=1.),'direct_target_transit')
+            if self.plan.get('transition_policy')=='hold_zoom_then_target_at_endpoint_v1':
+                self.travel(target['pose'],'direct_target_with_capture_zoom')
+            else:
+                if current['zoom']!=1.:self.move(dict(current,zoom=1.),'wide_before_transit')
+                self.travel(dict(target['pose'],zoom=1.),'direct_target_transit')
         if any(abs(self.io.position()[k]-target['pose'][k])>t for k,t in (('pan',.15),('tilt',.15),('zoom',.04))):
             self.move(target['pose'],'restore_capture_zoom')
         else:self.event('same_pose_move_skipped',instrument_id=target['id'])
         passed=[];last=None
-        attempts=0;quality_retries=self.plan.get('maximum_quality_retries',0)
+        attempts=0;quality_retries=self.plan.get('maximum_quality_retries',0);identity_retried=False
         while len(passed)<self.plan['frames_per_target'] and attempts<self.plan['frames_per_target']+quality_retries:
             attempts+=1
             self.check()
@@ -218,6 +232,17 @@ class CaptureRound:
             frame['match']=match
             self.event('appearance_check',instrument_id=target['id'],frame=frame['path'],result=match)
             if match['status']!='matched_reference':
+                # Retry a transient appearance/registration failure once with
+                # a NEW photograph, inside the existing total attempt budget.
+                # Ambiguous identity, geometry, transport and STOP errors are
+                # never converted into a retry or an accepted observation.
+                if (self.plan.get('speed_profile')=='balanced_v1' and not identity_retried
+                        and match.get('reason') in ('scene_registration_rejected','local_appearance_rejected')
+                        and attempts+self.plan['frames_per_target']<=self.plan['frames_per_target']+quality_retries
+                        and hasattr(self.io,'quality_retry')):
+                    identity_retried=True;passed=[]
+                    self.event('identity_fresh_retry',instrument_id=target['id'],reason=match['reason'])
+                    self.io.quality_retry(self.cancel);self.check();continue
                 return dict(instrument_id=target['id'],status='uncertain',
                     reason=match.get('reason','appearance_rejected'),image=frame['path'],
                     image_sha256=frame['sha256'],captured_at=frame['captured_at'],pose=frame['pose'],
@@ -249,7 +274,16 @@ class CaptureRound:
             captured_at=last['captured_at'],center_error=last['center_error'],optical_zoom=last['pose']['zoom'],
             image_status='one_shot_reference_checked_unverified_visit',
             evidence=evidence,matching_fresh_observations=len(passed),quality=last.get('quality_assessment'),
+            identity_methods=[f.get('match',{}).get('reason') for f in passed],
+            semantic_identity_checks=[f['match']['semantic_identity'] for f in passed if f.get('match',{}).get('semantic_identity')],
+            reference_basis='cached' if any(f.get('match',{}).get('reference_source')=='cached' for f in passed) else 'original',
             reading=None,visit_pose_verified=False)
+
+    def visits(self):
+        for target in self.plan['stops']:
+            started=time.monotonic()
+            self.event('target_started',instrument_id=target['id'])
+            yield target,self.visit(target),time.monotonic()-started
 
     def run(self):
         if not self.plan['ready_for_trial']:raise ValueError('round has blocked targets; prepare references first')
@@ -259,11 +293,8 @@ class CaptureRound:
         watcher=threading.Thread(target=self.watch,name='capture-round-watchdog');watcher.daemon=True;watcher.start()
         try:
             self.check();self.measured('preflight',self.io.preflight,self.plan);self.persist()
-            for target in self.plan['stops']:
-                visit_started=time.monotonic()
-                self.event('target_started',instrument_id=target['id'])
-                result=self.visit(target)
-                result['elapsed_seconds']=time.monotonic()-visit_started
+            for target,result,elapsed in self.visits():
+                result['elapsed_seconds']=elapsed
                 self.state['results'].append(result)
                 self.event('target_finished',instrument_id=target['id'],status=result['status'],
                            elapsed_seconds=result['elapsed_seconds'])

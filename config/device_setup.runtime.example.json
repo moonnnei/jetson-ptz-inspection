@@ -1,0 +1,11 @@
+{
+  "project_root": "/home/nvidia/jetson-ptz-inspection",
+  "console_config_path": "/home/nvidia/inspection-local/console.local.json",
+  "detector_root": "/home/nvidia/meter-runtime",
+  "preview_script": "/home/nvidia/jetson-ptz-inspection/scripts/start_meter_preview.py",
+  "data": "/home/nvidia/inspection-local/var/inspection-console",
+  "console_root": "/home/nvidia/inspection-local",
+  "console_port": 8775,
+  "preview_port": 8774,
+  "settings_path": "/home/nvidia/inspection-local/device-settings.json"
+}

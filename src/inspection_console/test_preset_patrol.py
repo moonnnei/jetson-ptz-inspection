@@ -4,7 +4,7 @@ import unittest
 
 from annotation_capture import AnnotatedCapture,annotation_plan
 from annotation_history import import_annotation_capture
-from preset_patrol import preset_plan,validate_preset,result_for_registry
+from preset_patrol import preset_plan,validate_preset,result_for_registry,publish_route
 from scheduler import Scheduler
 import test_annotation_capture as fixtures
 import test_console as console_tests
@@ -68,6 +68,43 @@ class PresetPlanTests(unittest.TestCase):
         self.assertEqual(original['stops'],retained['stops'])
         for stop in retained['stops']:
             self.assertTrue(self.store.image_path(stop['reference']['image']).exists())
+
+    def test_display_rename_rebinds_existing_proof_without_recommissioning(self):
+        state=self.commission_all();asset=state['instruments'][0]
+        original=copy.deepcopy(asset['commissioning']);position=copy.deepcopy(asset['visit_pose'])
+        self.store.rename_instrument(state['revision'],asset['id'],'主电流表')
+        changed=self.store.snapshot();current=next(a for a in changed['instruments'] if a['id']==asset['id'])
+        plan=preset_plan(changed,self.map_id,self.anchor,'after-rename')
+        self.assertTrue(plan['ready_for_trial'])
+        self.assertEqual(current['visit_pose'],position)
+        self.assertEqual(current['commissioning']['image_sha256'],original['image_sha256'])
+        self.assertEqual(current['commissioning']['job_id'],original['job_id'])
+
+    def test_rollback_profile_retains_legacy_transition_and_same_evidence_checks(self):
+        state=self.commission_all()
+        old=preset_plan(state,self.map_id,self.anchor,'legacy','legacy_v1')
+        fast=preset_plan(state,self.map_id,self.anchor,'fast','balanced_v1')
+        self.assertNotIn('transit_settle_policy',old)
+        self.assertNotIn('transition_policy',old)
+        self.assertEqual(old['frames_per_target'],fast['frames_per_target'])
+        self.assertEqual(old['quality_policy'],fast['quality_policy'])
+        self.assertEqual(old['appearance_strategy'],fast['appearance_strategy'])
+        self.assertEqual(validate_preset(old,state),old)
+
+    def test_execution_route_is_saved_without_silently_omitting_or_replacing_targets(self):
+        state=self.commission_all();plan=preset_plan(state,self.map_id,self.anchor,'actual-route')
+        ordered=[s['id'] for s in plan['stops']]
+        def start(s):s['jobs'].append(dict(id='execution-test',map_id=self.map_id,status='running',
+            mode='software_preset_capture',route=list(reversed(ordered)),results=[]))
+        self.store.change(None,'test_execution_start',{},start)
+        publish_route(self.store,'execution-test',plan)
+        current=self.store.snapshot();job=current['jobs'][-1]
+        self.assertEqual(job['route'],ordered)
+        self.assertEqual(job['route_source'],'software_preset_execution_plan')
+        self.assertEqual(validate_preset(plan,current),plan)
+        wrong=copy.deepcopy(plan);wrong['stops']=wrong['stops'][:-1]
+        with self.assertRaises(ValueError):publish_route(self.store,'execution-test',wrong)
+        self.assertEqual(self.store.snapshot()['revision'],current['revision'])
 
 
 class OneShotSchedulerTests(console_tests.RegistryFixture):

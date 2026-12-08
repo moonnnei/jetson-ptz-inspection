@@ -321,6 +321,31 @@ class SchedulingTests(RegistryFixture):
         self.engine = Scheduler(self.store,self.adapter,clock=lambda:self.time,monotonic=lambda:self.elapsed)
         self.engine.arm(self.state()['revision'])
 
+    def test_zero_delay_is_serial_and_finite_batch_stops(self):
+        self.make_engine()
+        self.engine.stop()
+        state=self.state()
+        self.store.configure_schedule(state['revision'],state['maps'][0]['id'],0,2)
+        self.engine.arm(self.state()['revision'])
+        for index in range(2):
+            self.engine.tick();self.engine.worker.join(2)
+            self.assertFalse(self.engine.worker.is_alive())
+        self.assertEqual(len(self.adapter.visits),4)
+        self.assertFalse(self.state()['schedule']['enabled'])
+        self.engine.tick();self.assertEqual(len(self.adapter.visits),4)
+
+    def test_interval_bounds_and_unlimited_configuration(self):
+        scene=self.state()['maps'][0]['id']
+        for value in (0,1,59,86400):
+            self.store.configure_schedule(self.state()['revision'],scene,value,None)
+            self.assertEqual(self.state()['schedule']['interval_seconds'],value)
+            self.assertIsNone(self.state()['schedule']['round_limit'])
+            self.assertFalse(self.state()['schedule']['enabled'])
+        for bad in (-1,86401,True,False,1.5,'60',None):
+            before=self.state()
+            with self.assertRaises(ValueError):self.store.configure_schedule(before['revision'],scene,bad)
+            self.assertEqual(self.state(),before)
+
     def test_fixed_delay_runs_without_browser_and_only_once_when_due(self):
         self.make_engine()
         self.engine.tick()

@@ -17,6 +17,7 @@ def click_target(current,x,y,focal=1542.84959310078):
 
 
 class ManualControl:
+    VIEW_MAX_AGE = 5.
     def __init__(self,camera=None,focal=1542.84959310078,lease=None,check=None):
         self.camera=camera;self.focal=focal;self.lease=lease;self.check=check or (lambda:None)
         self.lock=threading.RLock();self.io_lock=threading.Lock();self.thread=None
@@ -24,6 +25,7 @@ class ManualControl:
         self.cached=None;self.cached_at=0;self.owns_motion=False
         self.pending=None;self.executing=False;self.cancel=threading.Event()
         self.wake=threading.Event();self.closed=threading.Event()
+        self.rotation=lambda:180
 
     def active(self):
         with self.lock:return self.executing or self.pending is not None
@@ -45,25 +47,30 @@ class ManualControl:
                 stop_error=self.stop_error,result=copy.deepcopy(self.result),calibration='estimated_fov',epoch=self.epoch,queue_policy='latest_wins')
             if self.cached is not None:
                 result.update(pose=copy.deepcopy(self.cached),pose_age_ms=round((time.monotonic()-self.cached_at)*1000,1))
-                stamp=time.monotonic();self.views={k:v for k,v in self.views.items() if stamp-v[0]<2.}
+                stamp=time.monotonic();self.views={k:v for k,v in self.views.items() if stamp-v[0]<self.VIEW_MAX_AGE}
                 if not self.stop_error and stamp-self.cached_at<1.5:
                     key=identifier('view');self.views[key]=(stamp,self.epoch,copy.deepcopy(self.cached))
-                    while len(self.views)>24:self.views.pop(next(iter(self.views)))
+                    while len(self.views)>64:self.views.pop(next(iter(self.views)))
                     result['view_token']=key
             return result
 
     def start(self,command,view_token=None,x=None,y=None,step=2.):
         if self.camera is None or self.closed.is_set() or self.stop_error:raise ValueError('manual camera unavailable')
+        # Admit against the request's entry time, not time spent checking the
+        # registry/camera. Epoch and actual pose are still checked afterwards.
+        arrived=time.monotonic()
+        with self.lock:view=copy.deepcopy(self.views.get(view_token)) if command=='center' else None
         self.check();current=None
         if command=='center' and not self.active():
             with self.io_lock:current=self.position()
         with self.lock:
             current=current or copy.deepcopy(self.cached);limited=False;target=None
             if command=='center':
-                view=self.views.get(view_token);moving=self.active()
-                if (view is None or time.monotonic()-view[0]>2. or view[1]!=self.epoch or current is None or
+                moving=self.active()
+                if (view is None or arrived-view[0]>self.VIEW_MAX_AGE or view[1]!=self.epoch or current is None or
                     any(abs(current[k]-view[2][k])>t for k,t in (('pan',2. if moving else .3),('tilt',2. if moving else .3),('zoom',.1)))):
                     raise Conflict('画面位置已变化，请在当前画面重新点击')
+                if self.rotation()==0:x,y=1-number(x,0,1,'x'),1-number(y,0,1,'y')
                 target,limited=click_target(view[2],x,y,self.focal)
             elif command not in ('left','right','up','down','zoom_in','zoom_out'):raise ValueError('unknown manual action')
             step=number(step,.2,5.,'step');old=self.result.get('id') if self.active() and self.result else None
@@ -92,7 +99,9 @@ class ManualControl:
             with self.lock:
                 if self.result and self.result['id']==item['id']:self.result=copy.deepcopy(item)
         def stop():
-            try:self.camera.stop();self.stop_error=None
+            try:
+                action=getattr(self.camera,'halt',self.camera.stop) if cancel.is_set() else self.camera.stop
+                action();self.stop_error=None
             except Exception:self.stop_error='manual_STOP_unconfirmed';raise
         def watch():
             if not watch_done.wait(25):
@@ -111,6 +120,7 @@ class ManualControl:
                         target=dict(current);step=item['step']
                         axis,delta={'left':('pan',step),'right':('pan',-step),'up':('tilt',step),'down':('tilt',-step),
                                     'zoom_in':('zoom',.1),'zoom_out':('zoom',-.1)}[item['command']]
+                        if axis!='zoom' and self.rotation()==0:delta=-delta
                         lo,hi=(1.,2.) if axis=='zoom' else (0.,350. if axis=='pan' else 90.)
                         wanted=target[axis]+delta;target[axis]=round(max(lo,min(hi,wanted)),1);item['limited']=abs(target[axis]-wanted)>.06
                     report(status='moving',target=target)
@@ -152,7 +162,7 @@ class ManualControl:
     def stop(self):
         with self.lock:self.pending=None;self.cancel.set();self.epoch+=1;self.views.clear();self.wake.clear()
         if self.camera is not None and (self.owns_motion or self.stop_error):
-            try:self.camera.stop();self.stop_error=None
+            try:getattr(self.camera,'halt',self.camera.stop)();self.stop_error=None
             except Exception:self.stop_error='manual_STOP_unconfirmed';raise
         return dict(stop_requested=True)
 

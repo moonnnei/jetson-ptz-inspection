@@ -39,10 +39,10 @@ class ScanPipelineTests(unittest.TestCase):
             with patch.dict('sys.modules',{'capture_review_views':module}), \
                  patch('scene_initialization_io.ISAPIRingIO'),patch('scene_initialization_io.RingCapture',Capture):
                 if fail:
-                    with self.assertRaises(ValueError):backend.run(dict(scan=dict(kind='bounded_single_row_ring_scan',expected_frames=2)),Path(tmp)/'run',cancel,lambda *a:None)
+                    with self.assertRaises(ValueError):backend.run(dict(scan=dict(kind='bounded_single_row_ring_scan',expected_frames=2),orientation='rotate180_from_raw'),Path(tmp)/'run',cancel,lambda *a:None)
                     self.assertTrue(cancel.is_set())
                 else:
-                    result=backend.run(dict(scan=dict(kind='bounded_single_row_ring_scan',expected_frames=2)),Path(tmp)/'run',cancel,lambda *a:None)
+                    result=backend.run(dict(scan=dict(kind='bounded_single_row_ring_scan',expected_frames=2),orientation='rotate180_from_raw'),Path(tmp)/'run',cancel,lambda *a:None)
                     self.assertEqual(len(result['frames']),2)
             self.assertEqual(closed,[True]);self.assertIsNone(backend.active_scan)
 

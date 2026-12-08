@@ -24,4 +24,17 @@ class ReviewGroupTests(unittest.TestCase):
         s['candidates'].append(dict(id='third',map_id='m',frame_id='a',state='pending',bbox=[1500,500,1700,800],confidence=.9))
         self.assertEqual(len(review_groups(s,'m')),2)
 
+    def test_merged_leaf_cannot_hide_its_pending_keeper_from_commissioning(self):
+        s=fixtures.ProposalTests().state();s['instruments']=[]
+        original=review_groups(s,'m')[0]['candidate_id']
+        keeper=next(c['id'] for c in s['candidates'] if c['id']!=original)
+        leaf=next(c for c in s['candidates'] if c['id']==original)
+        leaf.update(state='merged',merged_into=keeper)
+        grouped=review_groups(s,'m')
+        self.assertEqual(grouped[0]['candidate_id'],keeper)
+        self.assertFalse(grouped[0]['excluded'])
+        self.assertEqual([g['candidate_id'] for g in groups(s,'m')['selected']],[keeper])
+        next(c for c in s['candidates'] if c['id']==keeper)['state']='rejected'
+        self.assertEqual(groups(s,'m')['selected'],[])
+
 if __name__=='__main__':unittest.main()

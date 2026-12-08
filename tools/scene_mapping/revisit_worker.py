@@ -38,10 +38,13 @@ def main(request):
     action = request['action']
     if action == 'normalize':
         image = read(request['raw'])
-        if request['orientation'] != 'rotate180_from_raw':
+        if request['orientation'] not in ('rotate180_from_raw','rotate0_from_raw'):
             raise ValueError('uncommissioned image orientation')
-        write(request['output'], cv2.flip(image, -1))
+        write(request['output'], cv2.flip(image, -1) if request['orientation']=='rotate180_from_raw' else image)
         return dict(width=image.shape[1], height=image.shape[0])
+    if action == 'locate_shared_view':
+        from shared_view_vision import locate_many
+        return locate_many(request,read)
     source, target = read(request['source']), read(request['target'])
     if source.shape != target.shape:
         raise ValueError('image dimensions changed')
@@ -51,8 +54,9 @@ def main(request):
         from duplicate_reference import locate_commissioned
         return locate_commissioned(source,target,request['bbox'],request['source_pose'],request['target_pose'])
     if action == 'locate_saved_pose':
+        from semantic_bridge import verifier
         return locate_saved_pose(source, target, request['bbox'],
-                                 request['source_pose'], request['target_pose'])
+                                 request['source_pose'], request['target_pose'],semantic_verifier=verifier(request))
     if action == 'annotation_transfer':
         from annotation_vision import transfer
         return transfer(source,target,request['bbox'])
@@ -101,9 +105,40 @@ def main(request):
     raise ValueError('unsupported image action')
 
 
-if __name__ == '__main__':
+def execute(request):
     started = time.time()
-    result = main(json.loads(sys.stdin.read(200000)))
+    result = main(request)
     result['image_worker_seconds'] = time.time()-started
     result['opencv'] = cv2.__version__
-    print(json.dumps(result, allow_nan=False))
+    return result
+
+
+def serve():
+    """Versioned JSON lines; a failed request cannot become a success response."""
+    while True:
+        raw = sys.stdin.readline(200001)
+        if not raw:
+            return
+        if len(raw) > 200000 or not raw.endswith('\n'):
+            raise ValueError('worker request exceeds protocol budget')
+        message = json.loads(raw)
+        if (message.get('protocol') != 1 or type(message.get('id')) is not int
+                or not isinstance(message.get('request'), dict)):
+            raise ValueError('invalid image worker envelope')
+        try:
+            response = dict(protocol=1, id=message['id'], ok=True,
+                            result=execute(message['request']))
+        except Exception as error:
+            response = dict(protocol=1, id=message['id'], ok=False,
+                            error=type(error).__name__)
+        print(json.dumps(response, allow_nan=False))
+        sys.stdout.flush()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--serve']:
+        serve()
+    elif not sys.argv[1:]:
+        print(json.dumps(execute(json.loads(sys.stdin.read(200000))), allow_nan=False))
+    else:
+        raise ValueError('unsupported image worker arguments')

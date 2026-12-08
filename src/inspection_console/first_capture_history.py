@@ -1,4 +1,5 @@
 """Trusted first-capture import; creates reference photos, never commissions poses."""
+from image_orientation import ORIENTATIONS
 import hashlib
 import json
 from pathlib import Path
@@ -74,7 +75,7 @@ def import_first_capture(store, directory, revision):
                 adaptive = plan['mode']=='adaptive'
                 if ((not adaptive and (not ok or not frame.get('centered') or pose(frame['pose'])['zoom']!=2.))
                         or adaptive and not inside_frame(frame, expected['teaching_plan']['frame_margin'])
-                        or frame.get('orientation') != 'rotate180_from_raw'
+                        or frame.get('orientation') not in ORIENTATIONS
                         or not close_pose(frame['pose'], child['visit_pose'])):
                     raise ValueError('first-capture reference not centered at the taught pose')
             last_received = fresh[-1]['received_monotonic']

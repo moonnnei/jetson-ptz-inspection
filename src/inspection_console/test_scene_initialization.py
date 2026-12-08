@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request,build_opener,ProxyHandler
 
@@ -67,6 +68,20 @@ class InitializationTests(unittest.TestCase):
         with self.assertRaises(ValueError):service.start(before)
         self.assertFalse(service.status()['available'])
         self.assertEqual(self.store.snapshot()['revision'],before)
+
+    def test_initialization_waits_for_batch_return_and_does_not_accept_failed_return(self):
+        service=self.start();state=self.store.snapshot();mid=state['initialization']['map_id']
+        def finish(s):
+            for q in s['annotation_queue']:q['state']='completed'
+        self.store.change(None,'test_targets_finished',{},finish)
+        runtime=dict(active=True,batch=dict(map_id=mid,status='running'),stop_error=None)
+        with patch.object(self.annotations,'status',return_value=runtime):service.tick()
+        self.assertEqual(self.store.snapshot()['initialization']['status'],'commissioning')
+        runtime.update(active=False,batch=dict(map_id=mid,status='failed'))
+        with patch.object(self.annotations,'status',return_value=runtime):service.tick()
+        result=self.store.snapshot()['initialization']
+        self.assertEqual(result['status'],'completed_with_uncertain')
+        self.assertFalse(result['ready_for_patrol'])
 
     def test_import_preserves_old_scene_binds_geometry_and_queues_without_human_confirmation(self):
         service=self.start();state=self.store.snapshot()

@@ -96,9 +96,15 @@ def audit(root, verify_manifest=False):
 
     for path in sorted((root / 'config').glob('*.example.json')):
         config = json.loads(path.read_text(encoding='utf-8'))
-        user_key='camera_user' if 'camera_origin' in config else 'user'
-        if config.get(user_key) != 'YOUR_CAMERA_USER':
-            errors.append('Example username is not a placeholder: ' + path.name)
+        runtime_keys = {'project_root', 'console_config_path', 'detector_root', 'preview_script',
+                        'data', 'console_root', 'console_port', 'preview_port', 'settings_path'}
+        if path.name == 'device_setup.runtime.example.json':
+            if set(config) != runtime_keys:
+                errors.append('Invalid device setup runtime example fields: ' + path.name)
+        else:
+            user_key='camera_user' if 'camera_origin' in config else 'user'
+            if config.get(user_key) != 'YOUR_CAMERA_USER':
+                errors.append('Example username is not a placeholder: ' + path.name)
         if any(k.lower() in ('password', 'passwd', 'secret', 'token') for k in config):
             errors.append('Credential field in example config: ' + path.name)
         for key in ('camera', 'camera_origin', 'rtsp_url'):

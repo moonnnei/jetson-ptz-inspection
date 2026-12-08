@@ -121,7 +121,7 @@ def initial_state():
                 schedule=dict(map_id=None, interval_seconds=300, enabled=False,
                               state='not_configured', next_due_at=None,
                               semantics='fixed_delay_after_completion',round_limit=None,
-                              completed_rounds=0,attempted_rounds=0,batch_id=None))
+                              completed_rounds=0,attempted_rounds=0,batch_id=None,capture_mode='daily'))
 
 
 class Store:
@@ -134,10 +134,12 @@ class Store:
         self.images.mkdir(exist_ok=True)
         self.path = self.root / 'registry.sqlite3'
         self.lock = threading.RLock()
+        self._activity_cache = None
         with self.connection() as db:
             db.execute('CREATE TABLE IF NOT EXISTS registry (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, revision INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS job_history (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS deleted_scenes (archive_id TEXT PRIMARY KEY, map_id TEXT NOT NULL, title TEXT NOT NULL, deleted_at TEXT NOT NULL, sha256 TEXT NOT NULL, payload TEXT NOT NULL)')
             db.execute('INSERT OR IGNORE INTO registry VALUES (1,0,?)', (json.dumps(initial_state()),))
         if os.name != 'nt':
             os.chmod(str(self.root), 0o700)
@@ -167,6 +169,29 @@ class Store:
             if include_history:
                 data['job_history'] = [json.loads(row[0]) for row in db.execute('SELECT payload FROM job_history ORDER BY id')]
             return data
+
+    def activity(self):
+        """Small revision-bound control flags, without reparsing photo history.
+
+        Recheck the SQLite revision every time: another process may have made a
+        legitimate registry change. The cached object is never returned mutable.
+        """
+        with self.lock, self.connection() as db:
+            revision = db.execute('SELECT revision FROM registry WHERE id=1').fetchone()[0]
+            if self._activity_cache is None or self._activity_cache[0] != revision:
+                state = json.loads(db.execute('SELECT payload FROM registry WHERE id=1').fetchone()[0])
+                initialization = state.get('initialization') or {}
+                value = dict(revision=revision, schedule_enabled=state['schedule']['enabled'],
+                    initialization_active=initialization.get('status') in
+                        ('scanning','detecting','mapping','importing','commissioning'),
+                    initialization_status=initialization.get('status'),
+                    annotation_paused=state.get('annotation_paused',False),
+                    annotation_queued=sum(q['state']=='queued' for q in state.get('annotation_queue',[])),
+                    registration_requested=any(m.get('automatic_registration_requested') and
+                        m['status']!='invalidated' for m in state['maps']),
+                    running_jobs=any(j['status']=='running' for j in state['jobs']))
+                self._activity_cache = (revision,value)
+            return copy.deepcopy(self._activity_cache[1])
 
     def change(self, expected, action, detail, function):
         if expected is not None and (type(expected) is not int or expected < 0):
@@ -496,7 +521,10 @@ class Store:
             self.editable(state, asset['map_id'])
             if state['schedule']['enabled']:
                 raise Conflict('pause periodic capture before renaming an instrument')
+            before=copy.deepcopy(dict(state,revision=revision))
             asset['name'] = value
+            from registry_annotations import rebind_unchanged_presets
+            rebind_unchanged_presets(state,asset['map_id'],before)
             return key
         return self.change(revision, 'instrument_rename', dict(id=key, name=value), apply)
 
@@ -623,16 +651,18 @@ class Store:
         return self.change(revision,'panorama_candidates_import',dict(map_id=payload['map_id'],
             operation_id=payload['operation_id'],observations=len(observations)),apply)
 
-    def configure_schedule(self, revision, map_id, seconds, round_limit=None):
-        if type(seconds) is not int or not 60 <= seconds <= 86400:
-            raise ValueError('interval must be an integer from 60 to 86400 seconds')
+    def configure_schedule(self, revision, map_id, seconds, round_limit=None, capture_mode='daily'):
+        from shared_views import MODES
+        if capture_mode not in MODES:raise ValueError('unsupported capture mode')
+        if type(seconds) is not int or not 0 <= seconds <= 86400:
+            raise ValueError('巡检间隔必须是0～86400之间的整数秒，0表示上一轮结束后继续')
         if round_limit is not None and (type(round_limit) is not int or not 1<=round_limit<=1000):
             raise ValueError('round_limit must be null or an integer from 1 to 1000')
         def apply(state):
             self.editable(state, map_id)
             state['schedule'].update(map_id=map_id, interval_seconds=seconds, enabled=False,
                 state='awaiting_hardware_validation', next_due_at=None,round_limit=round_limit,
-                completed_rounds=0,attempted_rounds=0,batch_id=None)
+                completed_rounds=0,attempted_rounds=0,batch_id=None,capture_mode=capture_mode)
             return copy.deepcopy(state['schedule'])
         return self.change(revision, 'schedule_configure', dict(map_id=map_id, seconds=seconds,round_limit=round_limit), apply)
 
@@ -671,7 +701,7 @@ class Store:
         # CLI-validated current pilot/capture results can introduce fresh images
         # that are not scan-source frames. Never allow arbitrary job paths.
         names.update(value for job in state['jobs'] for result in job.get('results',[])+job.get('progress_results',[])
-                     for value in [result.get('image'),result.get('crop_image')]
+                     for value in [result.get('image'),result.get('crop_image'),(result.get('reading_detail') or {}).get('diagnostic_image'),(result.get('reading_detail') or {}).get('face_image')]
                      if isinstance(value,str) and re.fullmatch(r'[a-f0-9]{64}\.(?:jpg|png)',value))
         if key not in names:
             # Older rounds remain available after leaving the recent-job window.
@@ -679,7 +709,7 @@ class Store:
             with self.connection() as db:
                 for row in db.execute('SELECT payload FROM job_history'):
                     job = json.loads(row[0])
-                    if any(key in (r.get('image'),r.get('crop_image')) for r in job.get('results',[])):
+                    if any(key in (r.get('image'),r.get('crop_image'),(r.get('reading_detail') or {}).get('diagnostic_image'),(r.get('reading_detail') or {}).get('face_image')) for r in job.get('results',[])):
                         names.add(key)
                         break
         if key not in names:

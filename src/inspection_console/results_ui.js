@@ -1,9 +1,10 @@
 'use strict';
 window.InspectionResults=(()=>{
   const Model=window.ResultGalleryModel,pictures=new Map(),saving=new Set();
-  let latest=null,model=null,currentMap=null,archive=[],archiveLoaded=false,archiveLoading=false;
+  let latest=null,model=null,currentMap=null,archive=[],archiveLoaded=false,archiveLoading=false,archiveEpoch=0;
   let selectedHistory=null,historyKey=null,historyMap=null,historyRounds=[],comparison=false,workspaceChosen=false;
   let renameRow=null,view=null,paintVersion=0,drag=null;
+  let exporting=false;
   const status={running:'采集中',completed:'已完成',completed_with_errors:'部分未成功',failed:'失败',stopped:'已停止',interrupted:'已中断'};
   const time=value=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'尚未拍摄';
   const editable=()=>latest&&!latest.schedule?.enabled&&!latest.runtime?.active_job&&!latest.manual_control?.active&&
@@ -24,7 +25,9 @@ window.InspectionResults=(()=>{
     if(row.kind==='previous')return '第 '+row.sourceRound+' 轮旧图 · '+(row.failed?'本轮未成功':'本轮待采集');
     return row.failed?'本轮未成功，暂无历史成功图':'等待首次采集';
   }
-  const rowKey=row=>JSON.stringify([row.id,row.name,row.kind,row.failed,row.photo,row.sourceRound,row.currentRound,row.snapshot]);
+  const rowKey=row=>JSON.stringify([row.id,row.name,row.kind,row.failed,row.photo,row.sourceRound,row.currentRound,row.snapshot,
+    row.sourceResult?.reading,row.sourceResult?.reading_status,row.sourceResult?.reading_detail,row.sourceResult?.reading_correction,
+    row.sourceResult?.reading_estimate,row.asset?.reading_profile?.sha256]);
   function photoRect(row,img){return row.photo.nativeCrop?{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight}:
     Model.cropRect(row.photo.bbox,img.naturalWidth,img.naturalHeight);}
   function onImage(img,success,failure){
@@ -64,7 +67,9 @@ window.InspectionResults=(()=>{
       edit.disabled=!editable();edit.title=editable()?'修改仪表名称':'采集或运动结束，并暂停周期后可改名';header.append(edit);
     }
     const open=()=>openViewer(row,canEdit?model.rows:historyRowsForViewer(row));
-    node.append(header,imageView(row,open),el('p',sourceText(row),'result-source '+row.kind),el('time',time(row.photo?.capturedAt),'result-timestamp'));
+    node.append(header);
+    const reading=window.MeterReadings?.card(row,canEdit);if(reading)node.append(reading);
+    node.append(imageView(row,open),el('p',sourceText(row),'result-source '+row.kind),el('time',time(row.photo?.capturedAt),'result-timestamp'));
     if(row.failed)node.append(el('p',row.snapshot?'此轮没有通过校验的新图。':'沿用旧图，拍摄时间保持不变。','result-error'));
     return node;
   }
@@ -131,6 +136,7 @@ window.InspectionResults=(()=>{
     if(!dialog.open)dialog.showModal();
     $('result-viewer-title').textContent=row.name+' · '+row.id;
     $('result-viewer-meta').textContent=sourceText(row)+' · 拍摄时间 '+time(p?.capturedAt);
+    refreshReading();
     $('result-viewer-detail').textContent=row.photo?.quality?.warnings?.includes('reachable_off_center')?'在可达位置采集，保留偏心构图。':'滚轮缩放 · 按住拖动 · ← → 切换仪表 · Esc 关闭';
     $('result-viewer-fresh').hidden=true;
     const index=rows.findIndex(r=>r.id===row.id);
@@ -158,16 +164,37 @@ window.InspectionResults=(()=>{
     if(index>=0&&index<view.rows.length)openViewer(view.rows[index],view.rows);
   }
   function refreshNotice(){
+    refreshReading();
     const row=view&&!view.row.snapshot&&view.mapId===currentMap?model.rows.find(r=>r.id===view.row.id):null;
-    $('result-viewer-fresh').hidden=!row||!row.photo||rowKey(row)===rowKey(view.row);
+    const samePhoto=row&&row.sourceJobId===view.row.sourceJobId&&row.sourceResult?.capture_id===view.row.sourceResult?.capture_id&&
+      row.photo?.source===view.row.photo?.source&&row.photo?.capturedAt===view.row.photo?.capturedAt;
+    $('result-viewer-fresh').hidden=!row||!row.photo||samePhoto;
+  }
+  function refreshReading(){
+    if(!view)return;
+    const root=$('result-viewer-reading');let row=view.row;
+    if(row.sourceResult?.capture_id){
+      const job=Model.mergeJobs(latest,archive).find(j=>j.id===row.sourceJobId);
+      const result=job?.results.find(r=>r.instrument_id===row.id&&r.capture_id===row.sourceResult.capture_id&&
+        r.image===row.sourceResult.image&&r.crop_sha256===row.sourceResult.crop_sha256);
+      if(result)row={...row,sourceResult:result};
+    }
+    // Refresh only the reading bound to this pinned photograph, never a newer photo's value.
+    view.readingRow=row;
+    const key=rowKey(row)+':'+editable()+':'+Boolean(latest?.capabilities?.reading);
+    if(root.dataset.key===key)return;
+    root.dataset.key=key;root.replaceChildren();
+    const reading=window.MeterReadings?.card(row,false);if(reading)root.append(reading);
   }
   function download(){
     if(!view?.rect||$('result-viewer-download').disabled)return;
-    const row=view.row,source=$('result-viewer-canvas'),canvas=el('canvas');canvas.width=Math.max(320,source.width);canvas.height=source.height+58;
+    const row=view.row,source=$('result-viewer-canvas'),canvas=el('canvas');canvas.width=Math.max(320,source.width);
+    refreshReading();canvas.height=source.height+84;
     const ctx=canvas.getContext('2d');if(!ctx)return;
     ctx.fillStyle='#f2f6fa';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(source,(canvas.width-source.width)/2,0);
     ctx.fillStyle='#18354b';ctx.font='600 14px sans-serif';ctx.fillText(row.name+' · '+row.id,10,source.height+21,canvas.width-20);
     ctx.font='12px sans-serif';ctx.fillText(time(row.photo.capturedAt)+' · 第 '+row.sourceRound+' 轮',10,source.height+44,canvas.width-20);
+    ctx.font='600 16px sans-serif';ctx.fillText('读数：'+(window.MeterReadings?.text(view.readingRow?.sourceResult)||'未读数'),10,source.height+70,canvas.width-20);
     canvas.toBlob(blob=>{
       if(!blob)return toast('导出失败，请重试。',true);
       const url=URL.createObjectURL(blob),link=el('a');link.href=url;
@@ -184,7 +211,10 @@ window.InspectionResults=(()=>{
     const body=el('tbody');[...registry,...[...ids].filter(id=>!registry.includes(id)).sort()].forEach(id=>{
       const tr=el('tr'),name=historical.assets.find(a=>a.id===id)?.name||id,th=el('th');th.append(el('strong',name),el('small',id));tr.append(th);
       columns.forEach(({rows})=>{const cell=el('td'),row=rows.find(r=>r.id===id);
-        if(row){cell.append(imageView(row,()=>openViewer(row,rows)),el('small',row.failed?'本轮未成功':time(row.photo?.capturedAt)));}
+        if(row){
+          cell.append(imageView(row,()=>openViewer(row,rows)),el('small',row.failed?'本轮未成功':time(row.photo?.capturedAt)));
+          const reading=row.photo&&window.MeterReadings?.card(row,false);if(reading)cell.append(reading);
+        }
         else cell.append(el('p','该轮未列入计划','muted'));
         tr.append(cell);
       });body.append(tr);
@@ -204,6 +234,7 @@ window.InspectionResults=(()=>{
     if(select.dataset.options!==optionsKey){select.replaceChildren();historyRounds.slice().reverse().forEach(r=>option(select,r.job.id,r.label+' · '+time(r.job.started_at)+' · '+(status[r.job.status]||r.job.status)));select.dataset.options=optionsKey;}
     select.disabled=!historyRounds.length;select.value=selectedHistory||'';
     const index=historyRounds.findIndex(r=>r.job.id===selectedHistory),round=historyRounds[index],rows=round?Model.historyRows(round,historical.assets):[];
+    $('results-export-history').disabled=exporting||!round||!rows.some(row=>row.photo);
     $('results-history-prev').disabled=index<=0;$('results-history-next').disabled=index<0||index>=historyRounds.length-1;
     $('results-history-grid').hidden=comparison;$('results-history-comparison').hidden=!comparison;
     $('results-compare-toggle').setAttribute('aria-pressed',String(comparison));
@@ -237,22 +268,25 @@ window.InspectionResults=(()=>{
     if(switched){currentMap=mapId;historyMap=mapId;historyKey=null;selectedHistory=null;$('results-date').value='';}
     const retained=new Map(archive.map(j=>[j.id,j]));(s.jobs||[]).filter(j=>j.status!=='running').forEach(j=>retained.set(j.id,j));archive=[...retained.values()];
     model=Model.build(s,mapId,archive);$('results-panel').hidden=false;
+    $('results-export-current').disabled=exporting||!model.rows.some(row=>row.photo&&row.kind!=='provisional');
     const c=model.current,stateText=c.job?(status[c.job.status]||c.job.status):'尚未开始';
     $('results-current-summary').textContent=c.label+' · '+stateText+' · 已确认新图 '+model.completed+' / '+model.targets+(model.previews?' · '+model.previews+' 张待整轮确认':'');
     $('results-progress').max=Math.max(1,model.targets);$('results-progress').value=model.completed+model.previews;
-    $('results-current-note').textContent='待采或失败时保留上一轮成功图。卡片上的时间始终是照片的实际拍摄时间。';
+    $('results-current-note').textContent='新图采集后自动读数；数值与所示照片绑定，可点击“修正”。待采或失败时沿用上一轮照片及其读数，拍摄时间保持不变。';
     $('dashboard-run-status').textContent=s.schedule?.enabled?'周期巡检已启用':s.runtime?.active_job?'任务执行中':'巡检已暂停';
     reconcile($('results-current-grid'),model.rows,true);refreshNotice();renderHistory();
     if(renameRow)$('result-rename-save').disabled=!editable();
   }
   async function loadArchive(){
     if(archiveLoaded||archiveLoading)return;archiveLoading=true;$('results-archive-state').textContent='读取历史…';
+    const epoch=archiveEpoch;
     try{
       const exported=await request('/api/export'),retained=new Map(archive.map(j=>[j.id,j]));
+      if(epoch!==archiveEpoch)return;
       (exported.job_history||[]).forEach(j=>retained.set(j.id,j));archive=[...retained.values()];archiveLoaded=true;
       $('results-archive-state').textContent='完整历史已载入';historyKey=null;if(latest)render(latest,currentMap);
-    }catch(error){$('results-archive-state').textContent='历史读取失败，可重试';toast(error.message,true);}
-    finally{archiveLoading=false;}
+    }catch(error){if(epoch===archiveEpoch){$('results-archive-state').textContent='历史读取失败，可重试';toast(error.message,true);}}
+    finally{if(epoch===archiveEpoch)archiveLoading=false;}
   }
   function tab(history){
     $('results-current').hidden=history;$('results-history').hidden=!history;
@@ -260,6 +294,24 @@ window.InspectionResults=(()=>{
     if(history){loadArchive();renderHistory();}
   }
   function historyStep(delta){const index=historyRounds.findIndex(r=>r.job.id===selectedHistory)+delta;if(index>=0&&index<historyRounds.length){selectedHistory=historyRounds[index].job.id;historyKey=null;renderHistory();}}
+  async function exportResults(historical){
+    if(exporting)return;
+    const owner=historical?historyMap:currentMap,job=historical?selectedHistory:null;
+    if(!owner||(historical&&!job))return;
+    exporting=true;let controller=new AbortController(),timer=setTimeout(()=>controller.abort(),120000);
+    $('results-export-current').disabled=true;$('results-export-history').disabled=true;
+    $('results-export-status').textContent='正在打包已保存的图片和读数…';
+    try{
+      const query='map_id='+encodeURIComponent(owner)+(job?'&job_id='+encodeURIComponent(job):'');
+      const response=await fetch('/api/results/export?'+query,{signal:controller.signal,cache:'no-store'});
+      if(!response.ok){const data=await response.json();throw Error(data.error||'导出失败');}
+      const blob=await response.blob(),url=URL.createObjectURL(blob),link=document.createElement('a');
+      link.href=url;link.download='inspection_'+owner+'_'+(job||'current')+'.zip';link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      $('results-export-status').textContent='已下载ZIP：原生图片、readings.csv、来源清单。';
+    }catch(error){$('results-export-status').textContent=error.name==='AbortError'?'导出超时，请重试。':error.message;toast($('results-export-status').textContent,true);}
+    finally{clearTimeout(timer);exporting=false;if(latest)render(latest,currentMap);}
+  }
   function bindViewer(){
     $('result-viewer-close').addEventListener('click',()=>$('result-viewer').close());
     $('result-viewer').addEventListener('close',()=>{
@@ -295,6 +347,8 @@ window.InspectionResults=(()=>{
     $('results-history-prev').addEventListener('click',()=>historyStep(-1));$('results-history-next').addEventListener('click',()=>historyStep(1));
     $('results-compare-toggle').addEventListener('click',()=>{comparison=!comparison;historyKey=null;renderHistory();});
     $('results-load-archive').addEventListener('click',()=>{archiveLoaded=false;loadArchive();});
+    $('results-export-current').addEventListener('click',()=>exportResults(false));
+    $('results-export-history').addEventListener('click',()=>exportResults(true));
     $('result-rename-form').addEventListener('submit',event=>{event.preventDefault();return rename();});
     $('result-rename-cancel').addEventListener('click',()=>$('result-rename-dialog').close());$('result-rename-dialog').addEventListener('close',()=>{renameRow=null;});
     bindViewer();if(state)render(state,mapId);loadArchive();
@@ -304,5 +358,6 @@ window.InspectionResults=(()=>{
     if(latest?.maps?.some(m=>m.id===id)){historyMap=id;selectedHistory=null;historyKey=null;$('results-date').value='';renderHistory();}
     tab(true);
   }
-  return {render,showHistory,workspace};
+  function invalidateArchive(){archiveEpoch++;archive=[];archiveLoaded=false;archiveLoading=false;historyKey=null;selectedHistory=null;historyMap=null;}
+  return {render,showHistory,workspace,invalidateArchive};
 })();

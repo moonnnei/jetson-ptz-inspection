@@ -5,18 +5,22 @@ One queued item produces at most one bounded attempt; uncertainty is retained,
 never converted into a request for a person to approve an image or type a pose.
 """
 import copy
+import json
 from pathlib import Path
 import threading
+import time
+from contextlib import ExitStack
 
 from annotation_capture import AnnotatedCapture,annotation_plan
 from annotation_history import import_annotation_capture
 from classified_annotation_io import ClassifiedAnnotationIO
 from references import read_reference_image
-from registry_annotations import (queue_box,materialize,finish_queue,
+from registry_annotations import (queue_box,queue_rebuild,materialize,finish_queue,
     direction_difference,merge_commissioned_duplicate)
 from region_detector import iou
 from scan_capture import ISAPIScanIO
 from store import Store,identifier
+from capture_profile import capture_profile
 
 
 class AnnotationService:
@@ -28,18 +32,30 @@ class AnnotationService:
         self.enabled=camera is not None
         self.lock=threading.RLock();self.thread=None;self.cancel=threading.Event()
         self.capture=None;self.outcome=None;self.stop_error=None
+        self.batch=None
 
-    def status(self):
+    def status(self,state=None):
         with self.lock:
-            state=self.store.snapshot()
+            if state is None:state=self.store.snapshot()
             queue=state.get('annotation_queue',[])
+            failed=[]
+            for q in queue:
+                if q['state'] not in ('uncertain','interrupted') or q.get('superseded_by') or q.get('rebuild_instrument_id'):continue
+                asset=next((a for a in state['instruments'] if a['id']==q.get('instrument_id')),None)
+                job=next((j for j in state['jobs'] if j['id']==q.get('job_id')),None)
+                row=next((r for r in job.get('results',[]) if r['instrument_id']==q.get('instrument_id')),{}) if job else {}
+                failed.append(dict(queue_id=q['id'],map_id=q['map_id'],instrument_id=q.get('instrument_id'),
+                    candidate_id=q.get('candidate_id'),name=asset['name'] if asset else '待建档表盘',
+                    reason=row.get('error') or q.get('error_type') or 'registration_not_verified',
+                    image=row.get('image'),attempt_number=q.get('attempt_number',1)))
             return dict(available=self.enabled,automatic_model_recheck=self.detector is not None,
                 active=self.thread is not None and self.thread.is_alive(),
                 paused=state.get('annotation_paused',False),
                 queued=sum(q['state']=='queued' for q in queue),
-                uncertain=sum(q['state'] in ('uncertain','interrupted') for q in queue),
+                uncertain=len(failed),failed_items=failed,
                 duplicates=sum(q['state']=='duplicate' for q in queue),
                 outcome=copy.deepcopy(self.outcome),stop_error=self.stop_error,
+                batch=copy.deepcopy(self.batch),
                 manual_operation_policy='missed_target_boxes_only')
 
     def queue(self,revision,frame_id,box):
@@ -128,40 +144,137 @@ class AnnotationService:
         return None
 
     def _run(self,queue_id):
+        self.batch=None
+        try:profile=capture_profile(self.console)
+        except (ValueError,OSError):
+            self.outcome=dict(status='uncertain',queue_id=queue_id,error_type='invalid_capture_profile')
+            self.store.change(None,'annotation_profile_refused',{},lambda s:s.update(annotation_paused=True))
+            return
+        entry=next((q for q in self.store.snapshot().get('annotation_queue',[]) if q['id']==queue_id),{})
+        if profile=='legacy_v1' or entry.get('rebuild_instrument_id'):
+            return self._run_legacy(queue_id)
         from capture_review_views import motion_lease,check_other_services
-        materialized=False
+        from annotation_batch import batch_queue,return_batch
+        io=None;folder=None;started=time.monotonic();self.batch=None
+        try:
+            with motion_lease():
+                try:
+                    check_other_services()
+                    anchor=ISAPIScanIO(self.camera).preflight()['anchor']
+                    selected=batch_queue(self.store.snapshot(),queue_id,anchor)
+                    context=dict(id=identifier('annotation-batch'),anchor=anchor)
+                    folder=self.root/'var/annotation-batches'/context['id'];folder.mkdir(parents=True,exist_ok=False)
+                    self.batch=dict(id=context['id'],status='running',total=len(selected['queue_ids']),
+                                    completed=0,results=[],anchor=anchor,map_id=selected['map_id'],started_at=__import__('store').now())
+                    io=ClassifiedAnnotationIO(self.camera,self.root,self.console,self.detector,check_other_services)
+                    with ExitStack() as resources:
+                        resources.enter_context(io.vision_session(self.cancel))
+                        if self.detector is not None:resources.enter_context(self.detector.session())
+                        for key in selected['queue_ids']:
+                            if self.cancel.is_set() or io.hard_stop_failed or self.stop_error:break
+                            if time.monotonic()-started>min(2400,180*len(selected['queue_ids'])+60):
+                                self.cancel.set();break
+                            state=self.store.snapshot()
+                            q=next((q for q in state['annotation_queue'] if q['id']==key),None)
+                            if q is None or q['state']!='queued':continue
+                            self._run_item(key,io,context)
+                            self.batch['results'].append(dict(queue_id=key,outcome=copy.deepcopy(self.outcome)))
+                            self.batch['completed']+=1
+                        if not self.cancel.is_set() and not io.hard_stop_failed and not self.stop_error:
+                            self.batch['return']=return_batch(io,self.store,selected['map_id'],context,self.cancel)
+                            complete=all(r['outcome'].get('status') in ('completed','duplicate') for r in self.batch['results'])
+                            self.batch['status']='completed' if complete else 'completed_with_uncertain'
+                        else:self.batch['status']='stopped'
+                finally:
+                    # Finish every camera operation while this same lease is held.
+                    if io is not None:
+                        try:
+                            if self.cancel.is_set() or io.hard_stop_failed:io.halt()
+                            else:io.stop()
+                        except Exception:self.stop_error='batch_STOP_unconfirmed'
+        except Exception as exc:
+            if self.batch:self.batch.update(status='stopped' if self.cancel.is_set() else 'failed',error_type=type(exc).__name__)
+            self.outcome=dict(status='uncertain',queue_id=queue_id,error_type=type(exc).__name__)
+            # Preparation failures must not spin on the same head every tick.
+            def failed(state):
+                q=next((q for q in state.get('annotation_queue',[]) if q['id']==queue_id),None)
+                if q and q['state']=='queued':q.update(state='uncertain',error_type=type(exc).__name__)
+            self.store.change(None,'annotation_batch_prepare_failed',dict(queue_id=queue_id),failed)
+        finally:
+            if self.cancel.is_set() or self.stop_error:
+                self.store.change(None,'annotation_batch_paused',{},lambda s:s.update(annotation_paused=True))
+            if self.batch:
+                self.batch.update(elapsed_seconds=time.monotonic()-started,
+                    image_worker=copy.deepcopy(io.image_worker_metrics) if io else None,
+                    movement=copy.deepcopy(io.motion_metrics) if io else None,stop_confirmed=not bool(self.stop_error))
+                if self.stop_error:self.batch['status']='failed'
+                if folder:(folder/'record.json').write_text(json.dumps(self.batch,ensure_ascii=False,indent=2),encoding='utf8')
+            with self.lock:self.capture=None
+
+    def _run_legacy(self,queue_id):
+        from capture_review_views import motion_lease,check_other_services
         try:
             with motion_lease():
                 check_other_services()
-                state=self.store.snapshot()
-                queued=next(q for q in state['annotation_queue'] if q['id']==queue_id)
-                result=materialize(self.store,state['revision'],queue_id)['result']
-                if result.get('duplicate_of'):
-                    self.outcome=dict(status='duplicate',queue_id=queue_id,duplicate_of=result['duplicate_of'])
-                    return
-                materialized=True
-                target=result['instrument_id']
-                state=self.store.snapshot()
-                anchor=ISAPIScanIO(self.camera).preflight()['anchor']
-                plan=annotation_plan(state,queued['map_id'],anchor,target,identifier('annotation-attempt'))
-                output=self.root/'var/auto-annotations'/queue_id
-                used=self.root/'var/annotation-plans-used';used.mkdir(parents=True,exist_ok=True)
-                with (used/plan['fingerprint']).open('x',encoding='utf8') as f:f.write(plan['attempt_id'])
                 io=ClassifiedAnnotationIO(self.camera,self.root,self.console,self.detector,check_other_services)
-                self.capture=AnnotatedCapture(io,output,plan,self.cancel)
-                record=self.capture.run()
-                imported=import_annotation_capture(self.store,output,self.store.snapshot()['revision'])
-                status='completed' if record['status']=='completed' else 'uncertain'
-                keeper=None
-                if status=='completed':
-                    asset=Store.find(self.store.snapshot(),'instruments',target)
-                    keeper=self._deduplicate(asset,io)
-                    if keeper:status='duplicate'
-                finish_queue(self.store,self.store.snapshot()['revision'],queue_id,status,imported['result']['job_id'])
-                self.outcome=dict(status=status,queue_id=queue_id,instrument_id=target,duplicate_of=keeper,
-                    elapsed_seconds=record['elapsed_seconds'],stop_confirmed=record['stop_confirmed'])
-                if not record['stop_confirmed']:self.stop_error='STOP_unconfirmed'
+                with ExitStack() as resources:
+                    resources.enter_context(io.vision_session(self.cancel))
+                    if self.detector is not None:resources.enter_context(self.detector.session())
+                    self._run_item(queue_id,io,None)
         except Exception as exc:
+            self.outcome=dict(status='uncertain',queue_id=queue_id,error_type=type(exc).__name__)
+            def failed(state):
+                q=next((q for q in state.get('annotation_queue',[]) if q['id']==queue_id),None)
+                if q and q['state']=='queued':q.update(state='uncertain',error_type=type(exc).__name__)
+            self.store.change(None,'annotation_prepare_failed',dict(queue_id=queue_id),failed)
+        finally:
+            if self.cancel.is_set() or self.stop_error:
+                self.store.change(None,'annotation_batch_paused',{},lambda s:s.update(annotation_paused=True))
+            with self.lock:self.capture=None
+
+    def _materialize_current(self,queue_id):
+        # Initialization progress uses this same Store lock. Keep the snapshot
+        # and its optimistic write together; no image work or motion is locked.
+        with self.store.lock:
+            state=self.store.snapshot()
+            queued=copy.deepcopy(next(q for q in state['annotation_queue'] if q['id']==queue_id))
+            result=materialize(self.store,state['revision'],queue_id)['result']
+        return queued,result
+
+    def _run_item(self,queue_id,io,batch):
+        materialized=False
+        try:
+            queued,result=self._materialize_current(queue_id)
+            if result.get('duplicate_of'):
+                self.outcome=dict(status='duplicate',queue_id=queue_id,duplicate_of=result['duplicate_of'])
+                return
+            materialized=True
+            target=result['instrument_id'];state=self.store.snapshot()
+            anchor=io.position()
+            profile='tracked_batch_v4' if batch else 'tracked_v3'
+            plan=annotation_plan(state,queued['map_id'],anchor,target,identifier('annotation-attempt'),profile,batch)
+            output=self.root/'var/auto-annotations'/queue_id
+            used=self.root/'var/annotation-plans-used';used.mkdir(parents=True,exist_ok=True)
+            with (used/plan['fingerprint']).open('x',encoding='utf8') as f:f.write(plan['attempt_id'])
+            self.capture=AnnotatedCapture(io,output,plan,self.cancel)
+            record=self.capture.run()
+            rebuilding=bool(queued.get('rebuild_instrument_id'))
+            imported=import_annotation_capture(self.store,output,self.store.snapshot()['revision'],
+                                               rebuild_queue_id=queue_id if rebuilding else None)
+            status='completed' if record['status']=='completed' else 'uncertain'
+            keeper=None
+            if status=='completed' and not rebuilding:
+                asset=Store.find(self.store.snapshot(),'instruments',target)
+                keeper=self._deduplicate(asset,io)
+                if keeper:status='duplicate'
+            if not rebuilding:
+                finish_queue(self.store,self.store.snapshot()['revision'],queue_id,status,imported['result']['job_id'])
+            self.outcome=dict(status=status,queue_id=queue_id,instrument_id=target,duplicate_of=keeper,
+                elapsed_seconds=record['elapsed_seconds'],stop_confirmed=record['stop_confirmed'],batch_id=batch['id'] if batch else None,
+                phase_timings=record.get('phase_timings',{}))
+            if not record['stop_confirmed']:self.stop_error='STOP_unconfirmed'
+        except Exception as exc:
+            if self.capture is not None and self.capture.stop_failed:self.stop_error='STOP_unconfirmed'
             if materialized:
                 try:finish_queue(self.store,self.store.snapshot()['revision'],queue_id,'uncertain')
                 except Exception:pass
@@ -186,6 +299,19 @@ class AnnotationService:
         if not self.enabled or self.stop_error:raise ValueError('automatic registration is unavailable')
         return self.store.change(revision,'automatic_annotation_resume',{},lambda s:s.update(annotation_paused=False))
 
+    def retry(self,revision,map_id,queue_ids=None):
+        if not self.enabled or self.stop_error:raise ValueError('automatic registration is unavailable')
+        with self.lock:
+            if self.thread is not None and self.thread.is_alive():raise ValueError('registration is active')
+            from registry_annotations import retry_failed
+            return retry_failed(self.store,revision,map_id,queue_ids)
+
+    def rebuild(self,revision,instrument_id):
+        if not self.enabled or self.stop_error:raise ValueError('自动建档当前不可用')
+        with self.lock:
+            if self.thread is not None and self.thread.is_alive():raise ValueError('自动建档正在执行')
+            return queue_rebuild(self.store,revision,instrument_id)
+
     def recover(self):
         """Pause every pending motion source before the scheduler can tick."""
         if not self.enabled:return
@@ -204,7 +330,7 @@ class AnnotationService:
         from capture_review_views import motion_lease
         try:
             with motion_lease():
-                self.camera.stop()
+                getattr(self.camera,'halt',self.camera.stop)()
                 for entry in entries:
                     finish_queue(self.store,self.store.snapshot()['revision'],entry['id'],'uncertain')
         except Exception:

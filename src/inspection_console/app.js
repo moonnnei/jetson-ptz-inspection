@@ -7,6 +7,8 @@ const acceptedStates=['confirmed','human_labeled','auto_verified'];
 const excludedStates=['rejected','merged','auto_uncertain','auto_duplicate'];
 const actionLabels = {import_map:'导入场景',review_confirm:'确认仪表',review_reject:'排除候选',review_restore:'恢复待审核',review_merge:'合并重复候选',review_bbox:'修正检测框',candidate_add:'人工补框',instrument_update:'更新仪表',map_invalidated:'场景失效',schedule_configure:'保存巡检配置',schedule_stop:'暂停巡检',schedule_arm:'启用巡检',restart_recovery:'重启恢复'};
 let state = null, mapId = null, frameId = null, selectedId = null;
+let stateLoad = null;
+let scheduleDraft = {mapId:null,dirty:false};
 let sceneStorage=null;
 try{sceneStorage=window.localStorage;}catch(_){}
 const sceneSelection=window.ResultGalleryModel.sceneSelection(sceneStorage);
@@ -90,11 +92,26 @@ function setTab(name) {
   document.body.dataset.tab = name;
 }
 async function load(force = false) {
-  const fresh = await request('/api/state');
+  if(stateLoad){
+    if(!force)return stateLoad;
+    await stateLoad.catch(()=>{});
+    return load(true);
+  }
+  const pending=loadState(force);stateLoad=pending;
+  try{return await pending;}finally{if(stateLoad===pending)stateLoad=null;}
+}
+async function loadState(force = false) {
+  let fresh;
+  if(state&&!force){
+    const update=await request('/api/updates?revision='+state.revision);
+    fresh=update.unchanged?{...state,...update.status}:await request('/api/state');
+  }else fresh=await request('/api/state');
   const changed = !state || state.revision !== fresh.revision;
   state = fresh;
+  window.MeterReadings?.update(state);
   const previousMap=mapId,preferred=typeof Initialization!=='undefined'?Initialization.preferredMap(state):null;
   mapId=sceneSelection.resolve(state.maps,mapId,preferred);
+  window.SceneDeletion?.update(state,mapId);
   const sceneChanged=previousMap!==mapId;
   if(sceneChanged){frameId=null;selectedId=null;}
   if(typeof Initialization!=='undefined'){
@@ -269,6 +286,15 @@ function renderAssets() {
   const wrap=el('div',null,'table-wrap'),table=el('table'),head=el('tr');
   ['计划采集','编号','名称','审核状态','云台回访','操作'].forEach(t=>head.append(el('th',t)));
   const thead=el('thead');thead.append(head);table.append(thead);const body=el('tbody');
+  const registration=state.automatic_registration;
+  const rebuildBlocked=state.runtime?.active_job||state.runtime?.stop_pending||state.runtime?.stop_error||
+    state.schedule.enabled||state.manual_control?.active||state.manual_control?.stop_error||
+    state.scene_initialization?.active||state.scene_initialization?.stop_error||
+    registration?.active||registration?.queued||registration?.stop_error;
+  const rebuilds=new Map();
+  for(const item of state.annotation_queue||[]){
+    if(item.rebuild_instrument_id)rebuilds.set(item.rebuild_instrument_id,item);
+  }
   assets.forEach(asset=>{
     const candidate=state.candidates.find(c=>c.id===asset.candidate_id),row=el('tr');
     const enabled=el('input');enabled.type='checkbox';enabled.checked=asset.enabled;enabled.setAttribute('aria-label','采集 '+asset.id);
@@ -279,20 +305,72 @@ function renderAssets() {
     const poseLabel=asset.pose_status==='verified'?'回访已验证':asset.pose_status==='automatic_duplicate'?'重复归档 → '+asset.duplicate_of:asset.pose_status==='uncertain'?'本次不确定':asset.pose_status==='invalidated'?'场景已失效':'待建立回访位置';
     row.append(el('td',labels[candidate.state]),el('td',poseLabel,'asset-state'));
     const actions=el('td');const save=button('保存',()=>act('/api/instruments/update',{id:asset.id,name:name.value,enabled:enabled.checked},'仪表清单已保存'));
-    save.disabled=map().status==='invalidated'||state.capabilities?.automatic_registration;actions.append(save);row.append(actions);body.append(row);
+    save.disabled=map().status==='invalidated'||state.capabilities?.automatic_registration;
+    if(state.capabilities?.automatic_registration&&asset.enabled&&asset.pose_status==='verified'&&asset.commissioning){
+      const rebuild=button('重新建档',()=>{
+        if(window.confirm('重新拍摄「'+asset.name+'」并验证回访位置？云台会自动移动。')){
+          act('/api/annotations/rebuild',{instrument_id:asset.id},'已加入单表重建档队列');
+        }
+      });
+      rebuild.disabled=Boolean(rebuildBlocked)||map().status==='invalidated';
+      actions.append(rebuild);
+      const latest=rebuilds.get(asset.id)?.state;
+      const status={queued:'等待重建档',commissioning:'正在重建档',completed:'重建档已完成',
+        uncertain:'重建档未通过，可重试',interrupted:'重建档已中断'}[latest];
+      if(status)actions.append(el('small',status,'muted'));
+    }else actions.append(save);
+    row.append(actions);body.append(row);
   });
   table.append(body);wrap.append(table);root.append(wrap);
   $('invalidate').disabled=map()?.status==='invalidated';
 }
+function scheduleSignature(){return JSON.stringify([$('interval').value,$('round-mode').value,$('round-limit').value,window.CaptureModes?.selected()||'daily']);}
+function markScheduleDraft(){
+  scheduleDraft={mapId,dirty:true};if(state)renderSchedule();
+}
+function syncScheduleDraft(schedule){
+  if(scheduleDraft.mapId!==mapId)scheduleDraft={mapId,dirty:false};
+  if(!scheduleDraft.dirty){
+    if(document.activeElement!==$('interval'))$('interval').value=String(schedule.interval_seconds);
+    $('round-mode').value=schedule.round_limit==null?'unlimited':'limited';
+    if(document.activeElement!==$('round-limit'))$('round-limit').value=String(schedule.round_limit??3);
+  }
+  const unlimited=$('round-mode').value==='unlimited';
+  $('round-limit').disabled=unlimited;$('round-limit-field').hidden=unlimited;
+}
+async function saveSchedule(event){
+  event.preventDefault();if(busy)return;
+  const owner=mapId,signature=scheduleSignature(),seconds=Number($('interval').value);
+  const unlimited=$('round-mode').value==='unlimited',limit=unlimited?null:Number($('round-limit').value);
+  if(!$('interval').value.trim()||!Number.isInteger(seconds)||seconds<0||seconds>86400)return toast('请输入0～86400之间的整数秒。',true);
+  if(!unlimited&&(!Number.isInteger(limit)||limit<1||limit>1000))return toast('请输入1～1000之间的巡检轮数，或选择无限巡检。',true);
+  const payload={map_id:owner,interval_seconds:seconds,round_limit:limit,capture_mode:window.CaptureModes?.selected()||'daily'};
+  busy=true;document.body.setAttribute('aria-busy','true');renderSchedule();
+  try{
+    for(let attempt=0;attempt<3;attempt++){
+      const fresh=await request('/api/state');
+      if(mapId!==owner)throw Error('场景已切换，请在当前场景重新保存。');
+      try{await request('/api/schedule/configure',{revision:fresh.revision,...payload});break;}
+      catch(error){if(attempt===2||error.status!==409||!/revision|data changed|修订/.test(error.message))throw error;}
+    }
+    if(mapId===owner&&signature===scheduleSignature())scheduleDraft.dirty=false;
+    await load(true);toast('已保存：轮间等待'+seconds+'秒，'+(unlimited?'无限巡检':limit+'轮')+'；尚未启用巡检。');
+  }catch(error){await load(true).catch(()=>{});toast(error.message,true);}
+  finally{busy=false;document.body.removeAttribute('aria-busy');renderSchedule();}
+}
 function renderSchedule() {
   const schedule=state.schedule;
-  if(document.activeElement!==$('interval'))$('interval').value=schedule.interval_seconds;
-  if(document.activeElement!==$('round-limit'))$('round-limit').value=schedule.round_limit??'';
+  window.CaptureModes?.update(state,mapId);
+  syncScheduleDraft(schedule);
   const selectedAssets=state.instruments.filter(a=>a.map_id===mapId&&a.enabled);
   const ready=Boolean(selectedAssets.length)&&selectedAssets.every(a=>a.pose_status==='verified'&&a.visit_pose);
   const connected=state.runtime.mode==='software_preset_capture'&&state.runtime.hardware_ready;
   const registration=state.automatic_registration||{};
   const registering=registration.active||(registration.queued>0&&!registration.paused)||Boolean(state.scene_initialization?.active);
+  const locked=Boolean(state.runtime.active_job||state.manual_control?.active||registering||map()?.status==='invalidated'||!mapId);
+  $('schedule-save').disabled=busy||locked;
+  $('schedule-edit-note').textContent=locked?'当前有任务或场景不可用，请先暂停再保存；未保存的输入会保留。':
+    scheduleDraft.dirty?'有未保存的修改。间隔是上一轮采图结束后的等待时间；0秒表示连续巡检。':'0秒表示连续巡检；保存配置不会自动开始巡检。';
   const automatic=Boolean(state.capabilities?.automatic_registration);
   if(automatic){
     document.querySelector('.sidebar-bottom small').textContent='环视发现 → 自动建档 → 周期采集';
@@ -307,7 +385,7 @@ function renderSchedule() {
     el('p','等待 '+(registration.queued||0)+' 项；本次不确定 '+(registration.uncertain||0)+' 项；已去重 '+(registration.duplicates||0)+' 项。'));
   if(registration.outcome?.instrument_id)$('annotation-status').append(el('p','最近处理：'+registration.outcome.instrument_id+' · '+registration.outcome.status));
   $('schedule-status').replaceChildren(el('strong',schedule.enabled?'巡检已启用':schedule.state==='batch_completed'?'本批次已完成，已自动停止':'巡检未启用'));
-  $('schedule-status').append(el('div','已选 '+selectedAssets.length+' 块仪表；间隔 '+schedule.interval_seconds+' 秒。'));
+  $('schedule-status').append(el('div','已选 '+selectedAssets.length+' 块仪表；已保存轮间等待 '+schedule.interval_seconds+' 秒；'+(schedule.round_limit==null?'无限巡检':schedule.round_limit+'轮')+'。'));
   if(schedule.batch_id||schedule.round_limit!=null)$('schedule-status').append(el('div','本批已完成 '+(schedule.completed_rounds||0)+' / '+(schedule.round_limit??'不限')+' 轮。'));
   $('schedule-status').append(el('div',connected?(ready?'软件预置位已就绪，可自动逐表采集。':'部分仪表尚未建立可回访位置。'):'实机采集尚未连接。'));
   if(schedule.map_id && schedule.map_id!==mapId)$('schedule-status').append(el('div','已保存配置属于另一个场景；保存后将切换到当前场景。'));
@@ -433,9 +511,12 @@ $('stop').addEventListener('click',()=>act('/api/schedule/stop',{},'已请求暂
 $('invalidate').addEventListener('click',()=>{
   if(confirm('将当前场景置为失效，并暂停该场景的仪表采集。历史图像与审核记录会保留，之后需要重新建图。'))act('/api/maps/invalidate',{map_id:mapId},'场景已失效，需重新建图');
 });
-$('schedule-form').addEventListener('submit',event=>{event.preventDefault();act('/api/schedule/configure',{map_id:mapId,interval_seconds:Number($('interval').value),round_limit:$('round-limit').value.trim()===''?null:Number($('round-limit').value)},'巡检配置已保存；执行保持暂停');});
+$('schedule-form').addEventListener('submit',saveSchedule);
+['interval','round-limit'].forEach(id=>$(id).addEventListener('input',markScheduleDraft));
+$('round-mode').addEventListener('change',markScheduleDraft);
+$('capture-mode').addEventListener('change',markScheduleDraft);
 $('arm').addEventListener('click',()=>act('/api/schedule/arm',{},'周期巡检已启用'));
-$('run-once').addEventListener('click',()=>act('/api/patrol/run-once',{map_id:mapId},'单轮自动采集已开始；结束后停止'));
+$('run-once').addEventListener('click',()=>act('/api/patrol/run-once',{map_id:mapId,capture_mode:window.CaptureModes?.selected()||'daily'},'单轮自动采集已开始；结束后停止'));
 $('annotation-discover').addEventListener('click',()=>act('/api/annotations/discover',{map_id:mapId},'检测候选已加入自动复检队列'));
 $('annotation-resume').addEventListener('click',()=>act('/api/annotations/resume',{},'自动建档已继续'));
 $('reference-plan').addEventListener('click',async()=>{
@@ -480,4 +561,4 @@ $('scan-form').addEventListener('submit',async event=>{
   }catch(error){toast(error.message,true);}
 });
 load().catch(error=>{$('connection').textContent='连接失败';toast(error.message,true);});
-setInterval(()=>{if(!busy&&!drawMode&&!window.PanoramaWorkbench?.active()&&(typeof OverviewReview==='undefined'||!OverviewReview.active()))load().catch(()=>{$('connection').textContent='连接中断 · 正在自动恢复';});},1200);
+setInterval(()=>{if(!document.hidden&&!busy&&!drawMode&&!window.PanoramaWorkbench?.active()&&(typeof OverviewReview==='undefined'||!OverviewReview.active()))load().catch(()=>{$('connection').textContent='连接中断 · 正在自动恢复';});},1200);

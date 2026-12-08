@@ -8,7 +8,7 @@ class ClassifiedAnnotationIO(AnnotationIO):
         self.detector=detector
 
     def automatic(self):
-        return self.plan['target']['references'][0]['selection']=='automatic_unverified_proposal'
+        return self.plan['target']['references'][0]['selection'] in ('automatic_unverified_proposal','automatically_verified')
 
     def category(self,frame,box):
         if self.detector is None:raise ValueError('automatic proposals require the meter detector')
@@ -20,12 +20,16 @@ class ClassifiedAnnotationIO(AnnotationIO):
     def bootstrap(self,reference,frame):
         match=AnnotationIO.bootstrap(self,reference,frame)
         if not self.automatic():
-            if match['status']=='matched_reference' or self.detector is None:return match
-            checked=self.category(frame,reference['bbox'])
+            if self.detector is None:return match
+            # A human box can contain background or only part of the dial.
+            # Refine even a successful transfer using one uniquely overlapping
+            # fresh detector result; do not make a category hit prove identity.
+            checked=self.category(frame,match.get('bbox') or reference['bbox'])
             if checked['accepted']:
                 return dict(status='matched_reference',reason='fresh_meter_near_human_annotation',
                     bbox=checked['bbox'],basis='fixed_pose_human_box_plus_fresh_NCNN_meter',
-                    category_verified=True,category_recheck=checked)
+                    category_verified=True,category_recheck=checked,
+                    annotation_transfer=match)
             return match
         # A failed old-scene registration does not block a NEW image or a
         # bounded semantic check at the original posed annotation.

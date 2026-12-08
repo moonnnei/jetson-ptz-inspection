@@ -13,11 +13,17 @@ const data={revision:4,maps:[{id:'old',title:'原场景',created_at:'2026-10-23T
   candidates:[],instruments:[],runtime:{mode:'software_preset_capture'}};
 const saved=new Map([['inspection.selected-scene.v1','old']]),renders=[],requests=[];
 let preferred=null,unfollowed=0,opened=null;
-const context={state:null,mapId:null,frameId:null,selectedId:null,document:{body:{dataset:{tab:'review'}}},
+const context={state:null,stateLoad:null,mapId:null,frameId:null,selectedId:null,document:{body:{dataset:{tab:'review'}}},
   sceneSelection:Model.sceneSelection({getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)}),
   window:{ResultGalleryModel:Model,InspectionResults:{render:(s,id)=>renders.push(id),showHistory:id=>{opened=id;}}},
   Initialization:{preferredMap:()=>preferred,update(){},unfollow(){preferred=null;unfollowed++;}},
-  $:id=>nodes.get(id),request:async url=>{requests.push(url);assert.equal(url,'/api/state');return structuredClone(data);},
+  $:id=>nodes.get(id),request:async (url,body)=>{
+    requests.push(url);assert.equal(body,undefined);
+    if(url==='/api/state')return structuredClone(data);
+    const match=/^\/api\/updates\?revision=(\d+)$/.exec(url);
+    assert(match,'scene navigation can only fetch state or poll a revision');
+    return {unchanged:Number(match[1])===data.revision,status:{runtime:structuredClone(data.runtime)}};
+  },
   option:(select,value,label)=>select.children.push({value,label}),reviewCandidates:()=>[],
   map:()=>context.state?.maps.find(m=>m.id===context.mapId),frame:()=>context.state?.frames.find(f=>f.id===context.frameId),
   stamp:v=>v,setTab(){},renderReview(){},renderAssets(){},renderSchedule(){},renderHistory(){},setDrawMode(){},toast(){}};
@@ -37,6 +43,6 @@ vm.runInContext(js.slice(js.indexOf("$('map-select').addEventListener"),js.index
   data.maps.push({id:'newest',title:'另一个新场景'});data.revision++;
   await context.load();assert.equal(context.mapId,'old','subsequent poll preserves a manually selected old scene');
   nodes.get('scene-open-history').handlers.click();assert.equal(opened,'old');assert(nodes.get('results-panel').scrolled);
-  assert(requests.every(p=>p==='/api/state'),'scene navigation cannot start, stop or move any hardware');
+  assert(requests.some(p=>p.startsWith('/api/updates?revision=')),'scene selection survives actual revision polling');
   console.log('Scene navigation: reload persistence, explicit scan follow, old-scene selection, history entry and GET-only navigation passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

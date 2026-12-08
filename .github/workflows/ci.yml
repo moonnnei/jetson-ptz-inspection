@@ -32,14 +32,17 @@ jobs:
           node scripts/test_panorama_workbench_ui.js
           node scripts/test_vendor_csp.js
           node scripts/test_results_model.js
+          node scripts/test_reading_correction_ui.js
           node scripts/test_results_ui.js
           node scripts/test_scene_navigation_ui.js
+          node scripts/test_scene_deletion_ui.js
           node scripts/test_workbench_ui.js
           node scripts/test_console_live_ui.js
           node scripts/test_initialization_ui.js
           node scripts/test_first_capture_ui.js
           node scripts/test_patrol_ui.js
           node scripts/test_overview_ui.js
+          node tools/web_ui/check_device_setup.js
       - name: Public release audit and file manifest
         run: python scripts/check_release.py --verify-manifest
       - name: Bash syntax
@@ -69,3 +72,5 @@ jobs:
         run: python -m pip install -r tools/scene_mapping/requirements.txt
       - name: Geometry and proposal tests without model downloads
         run: python -m unittest discover -s tools/scene_mapping -p "test_*.py" -v
+      - name: Dial geometry and reading tests
+        run: python -m unittest discover -s tools/meter_reading -p "test_*.py" -v

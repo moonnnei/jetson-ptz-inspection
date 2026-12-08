@@ -1,5 +1,6 @@
 """First teaching uses cross-view matching; saved-pose rechecks use the ROI matcher."""
 from teaching_io import TeachingIO
+from image_orientation import ORIENTATIONS
 
 
 class FirstCaptureIO(TeachingIO):
@@ -16,7 +17,7 @@ class FirstCaptureIO(TeachingIO):
         if (not frame.get('purpose', '').startswith('independent_revisit_')
                 and frame.get('purpose') != 'adaptive_zoom_recovery'):
             return TeachingIO.locate(self, reference, frame)
-        if (reference.get('orientation') != 'rotate180_from_raw'
+        if (reference.get('orientation') not in ORIENTATIONS
                 or frame.get('orientation') != reference['orientation']):
             raise ValueError('independent-revisit image orientations differ')
         return self.vision(dict(action='locate_saved_pose', source=str(self.source_path(reference)),

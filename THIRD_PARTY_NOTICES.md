@@ -40,3 +40,18 @@ Real-ESRGAN 的实验配置、权重哈希与原始来源链接见[超分对照]
 - legacy目录仅包含本工程早期集成脚本，不附Darknet源码、共享库或旧模型；它不是当前NCNN主线的可独立运行安装包。
 - 不声明拥有Ultralytics模型架构、预训练权重或NCNN/OpenCV的原创权。项目名称及厂商名称仅用于说明兼容性和来源。
 - 完整对应源码的范围及具体再分发义务按适用许可核对，不以“只上传部分脚本”或“转换格式”规避模型许可。
+
+
+## 2026-10-29 隔离自动读数运行时
+
+新增运行时由固定官方包组成，安装在服务用户目录，不替换系统 Python。公开工程提供准备与安装脚本；ARM64 依赖包、现场图像和当前仪表权重不加入公开文件清单。私有交付中单独保存官方下载地址、版本、SHA256 、可获得的 wheel 内原始声明及上游许可入口，不能将这些组件重新声明为本工程原创代码。
+
+| 组件 | 本轮固定版本 | 上游来源与许可入口 |
+| --- | --- | --- |
+| CPython | 3.8.20 | [Python 官方源码](https://www.python.org/ftp/python/3.8.20/)，源码内 LICENSE |
+| RapidOCR-onnxruntime | 1.3.24 | [固定 PyPI 包](https://pypi.org/project/rapidocr-onnxruntime/1.3.24/)，PyPI 元数据中的 Apache-2.0 声明，完整许可参见上游 |
+| OCR 模型上游 | 固定包内 PP-OCR 模型 | [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)，模型与框架来源分别保留，不是本工程训练的读数模型 |
+| ONNX Runtime | 1.12.1 ARM64 | [微软源码与 MIT 许可](https://github.com/microsoft/onnxruntime/tree/v1.12.1) |
+| OpenCV-headless / NumPy | 4.5.5.64 / 1.21.6 | 官方 PyPI wheel 内保留的许可证与第三方声明 |
+
+自动读数的盘面几何、刻度选择及控制侧绑定是本工程的集成与修订；引用和安装 RapidOCR 不等于训练了一个端到端深度学习仪表读数网络。当前 NCNN 检测和 ORT OCR 均使用 CPU。

@@ -90,3 +90,39 @@ def nearest_stops(stops, start):
         result.append(item)
         current = item['pose']
     return result, total
+
+
+def motion_seconds(a,b):
+    """Conservative software cost, NOT a measured S6 speed or hardware promise.
+
+    Includes bounded waypoints and the current normal final-return zoom policy.
+    Weights can be replaced after measured timing; never enables axis wrapping.
+    """
+    a,b=pose(a),pose(b)
+    distance=max(abs(a[k]-b[k]) for k in ('pan','tilt'))
+    if distance<=.15 and abs(a['zoom']-b['zoom'])<=.04:return 0.
+    segments=max(1,int(math.ceil(distance/19.5)))
+    return distance/15.+abs(a['zoom']-b['zoom'])*3.+segments*.5+.8
+
+
+def timed_stops(stops,start):
+    """Deterministic NN + 2-opt over a CLOSED bounded-axis route."""
+    start=pose(start)
+    pending=list(stops);ordered=[];current=start
+    while pending:
+        item=min(pending,key=lambda r:(motion_seconds(current,r['pose']),r['id']))
+        pending.remove(item);ordered.append(item);current=item['pose']
+    def total(rows):
+        points=[start]+[r['pose'] for r in rows]+[start]
+        return sum(motion_seconds(a,b) for a,b in zip(points,points[1:]))
+    score=total(ordered)
+    for unused in range(max(1,len(ordered)*len(ordered))):
+        best,best_score=ordered,score
+        for left in range(len(ordered)-1):
+            for right in range(left+2,len(ordered)+1):
+                option=ordered[:left]+list(reversed(ordered[left:right]))+ordered[right:]
+                value=total(option)
+                if value<best_score-1e-9:best,best_score=option,value
+        if best is ordered:break
+        ordered,score=best,best_score
+    return ordered,round(score,6)

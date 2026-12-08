@@ -101,6 +101,7 @@ const Workbench=(()=>{
     renderSchedule();
     if(busyNow){$('run-once').disabled=true;$('arm').disabled=true;}
     document.querySelectorAll('[data-camera-command]').forEach(b=>b.disabled=!!blocked()||!camera?.available||!!camera?.stop_error);
+    $('live-rotation').disabled=busyNow;
     if($('scene-exclude'))$('scene-exclude').disabled=!selectedBoxes.size;
     if($('scene-selection'))$('scene-selection').textContent=selectedBoxes.size?'已选 '+selectedBoxes.size+' 项':'默认保留所有框；排除误检，画框补漏。';
     syncList();
@@ -116,17 +117,18 @@ const Workbench=(()=>{
     finally{sending=false;update(state);}
   }
   async function sendMove(command,point){
+    let clickView=null;
     if(command==='center'){
-      camera=await request('/api/camera/status');
-      if(!window.LiveView?.ready()||!camera.view_token){toast('等待新的实时画面后再点击。',true);return;}
+      clickView=await request('/api/camera/status');
+      camera=clickView;
+      if(!window.LiveView?.ready()||!clickView.view_token){toast('等待新的实时画面后再点击。',true);return;}
     }
     moving=true;update(state);
     try{
-      const payload={revision:state.revision,command,step:Number($('manual-step').value)};
+      const payload={revision:state.revision,command,step:Number($('manual-step').value),image_rotation:window.LiveView?.rotation()};
       if(point){
-        // The backend is calibrated to the upright, rotated camera picture.
-        const p=window.LiveView?.rotation()===180?point:[1-point[0],1-point[1]];
-        Object.assign(payload,{x:p[0],y:p[1],view_token:camera.view_token});
+        // Coordinates are in the corrected image; backend owns installation mapping.
+        Object.assign(payload,{x:point[0],y:point[1],view_token:clickView.view_token});
       }
       const result=await request('/api/camera/move',payload);
       $('camera-status').textContent=result.limited?'正在移动；已到达部分机械边界。':'正在移动…';

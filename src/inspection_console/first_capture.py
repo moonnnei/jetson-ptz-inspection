@@ -1,4 +1,5 @@
 """Finite first-capture workflow over reviewed scan references, without readings."""
+from image_orientation import ORIENTATIONS
 import copy
 import hashlib
 import json
@@ -35,7 +36,7 @@ def first_capture_plan(state, map_id, anchor, operation_id=None, mode='strict'):
         ref = target['references'][0]
         reason = None
         if (ref['source_kind'] != 'bounded_scan_capture' or ref['source_pose'] is None
-                or ref['orientation'] != 'rotate180_from_raw'):
+                or ref['orientation'] not in ORIENTATIONS):
             reason = 'oriented_scan_source_pose_required'
         elif (ref['width'], ref['height']) != (2560, 1440):
             reason = 'scan_resolution_profile_mismatch'
@@ -104,7 +105,7 @@ class FirstCaptureBatch:
                 self.cancel.set()
                 try:
                     if self.active_io is not None:
-                        self.active_io.stop()
+                        getattr(self.active_io,'halt',self.active_io.stop)()
                 except Exception:
                     self.watch_fault = True
                 return
@@ -151,7 +152,8 @@ class FirstCaptureBatch:
             watcher.join(timeout=4)
             if self.active_io is not None:
                 try:
-                    self.active_io.stop()
+                    action=getattr(self.active_io,'halt',self.active_io.stop) if self.cancel.is_set() else self.active_io.stop
+                    action()
                 except Exception:
                     self.watch_fault = True
             if self.watch_fault or watcher.is_alive():

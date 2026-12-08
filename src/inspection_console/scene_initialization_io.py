@@ -11,6 +11,7 @@ import queue
 from region_detector import iou
 from ring_capture import RingCapture,ISAPIRingIO,ring_plan
 from scan_capture import ISAPIScanIO
+from image_orientation import camera_tag,camera_rotation
 
 
 def merge(rows):
@@ -31,6 +32,27 @@ def map_hits(result,crop,width,height,source):
     return rows
 
 
+def discovery_hypotheses(complete,edges,width,height):
+    """Keep confident artificial-seam proposals pending fresh commissioning.
+
+    An expanded crop can change a small object's scale/context enough to erase a
+    correct detection. That is not negative evidence for the original full view.
+    This function creates no verified poses, templates or successful captures.
+    Complete detections always win over provisional duplicates.
+    """
+    rows=merge(complete)
+    for row in merge(edges):
+        x,y,r,b=row['bbox']
+        if (not row.get('internal_edge') or row['confidence']<.60 or
+            not row['source'].startswith('ncnn_initialization/shape_') or
+            min(r-x,b-y)<24 or min(x,y,width-r,height-b)<4):continue
+        if any(iou(row['bbox'],d['bbox'])>=.45 for d in rows):continue
+        candidate=dict(row,source=row['source'].replace('ncnn_initialization/',
+            'ncnn_initialization/provisional_edge/',1))
+        rows.append(candidate)
+    return rows
+
+
 class SceneInitializationIO:
     def __init__(self,camera,project_root,detector,fallback_focal=1542.84959310078):
         self.camera,self.root,self.detector=camera,Path(project_root),detector
@@ -45,7 +67,7 @@ class SceneInitializationIO:
         from area_scan import area_plan
         scan=ring_plan(anchor) if bounds is None else area_plan(anchor,bounds,self.fallback_focal)
         return dict(scan=scan,model_sha256=self.detector.hashes,
-                    fallback_focal_pixels=self.fallback_focal,orientation='rotate180_from_raw',
+                    fallback_focal_pixels=self.fallback_focal,orientation=camera_tag(self.camera),
                     processing_budget_seconds=900,maximum_candidates=12,per_candidate_seconds=180,
                     source_resolution=[2560,1440],periodic_capture_enabled=False)
 
@@ -71,6 +93,7 @@ class SceneInitializationIO:
             with self.lock:self.process=None
 
     def run(self,prepared,directory,cancel,progress):
+        if prepared['orientation']!=camera_tag(self.camera):raise ValueError('图像方向已改变，请重新生成扫描计划')
         from capture_review_views import motion_lease,check_other_services
         directory=Path(directory)
         directory.mkdir(parents=True,exist_ok=False)
@@ -139,7 +162,7 @@ class SceneInitializationIO:
             self.check(cancel,started)
             folder=directory/('view-%02d'%(index+1));folder.mkdir()
             metadata=self.vision(dict(action='prepare',source=str(directory/'scan'/raw['path']),
-                output=str(folder),orientation='rotate180_from_raw'),cancel)
+                output=str(folder),orientation=camera_tag(self.camera)),cancel)
             if (metadata['width'],metadata['height'])!=(2560,1440):raise ValueError('review initialization source profile')
             kept=[];edges=[]
             for item in metadata['crops']:
@@ -147,8 +170,8 @@ class SceneInitializationIO:
                 result=self.detector.predict(folder/item['path']);calls+=1
                 for row in map_hits(result,item['box'],2560,1440,item['source']):
                     (edges if row['internal_edge'] else kept).append(row)
-            # Recheck up to four merged artificial seam fragments in expanded
-            # original-image crops. A crop cut is never accepted as a complete box.
+            # Recheck four artificial seam fragments. Failure of this one crop
+            # must not silently erase a confident discovery hypothesis.
             for n,row in enumerate(merge(edges)[:4]):
                 self.check(cancel,started)
                 x,y,r,b=row['bbox'];dx=(r-x)*.65;dy=(b-y)*.65
@@ -158,10 +181,11 @@ class SceneInitializationIO:
                 self.vision(dict(action='crop',source=str(folder/metadata['path']),bbox=box,output=str(path)),cancel)
                 result=self.detector.predict(path);calls+=1
                 kept.extend(d for d in map_hits(result,box,2560,1440,'edge_recheck') if not d['internal_edge'])
-            detections=[{k:d[k] for k in ('bbox','confidence','source')} for d in merge(kept)]
+            detections=[{k:d[k] for k in ('bbox','confidence','source')}
+                        for d in discovery_hypotheses(kept,edges,2560,1440)]
             frame=dict(raw,path=str(folder/metadata['path']),sha256=metadata['sha256'],
                 raw_source_path=str(directory/'scan'/raw['path']),raw_source_sha256=raw['sha256'],
-                orientation='rotate180_from_raw',detections=detections)
+                orientation=metadata['orientation'],detections=detections)
             frames.append(frame)
             progress('detecting',dict(views=index+1,total_views=total,model_calls=calls,
                                       candidates=sum(len(f['detections']) for f in frames)))
@@ -169,7 +193,7 @@ class SceneInitializationIO:
         progress('mapping',dict(views=len(frames),total_views=len(frames),model_calls=calls))
         preview=directory/'ring-preview.png'
         projected=self.vision(dict(action='preview',frames=frames,output=str(preview),
-            fallback_focal_pixels=self.fallback_focal,yaw_image_sign=1),cancel,timeout=120)
+            fallback_focal_pixels=self.fallback_focal,yaw_image_sign=1 if camera_rotation(self.camera)==180 else -1),cancel,timeout=120)
         self.check(cancel,started)
         manifest=dict(title='自动初始化 / '+record['started_at'],provenance='bounded_scan_capture',frames=frames,
             overview=dict(path=str(preview),sha256=projected['sha256'],kind='pose_projected_ring_preview',

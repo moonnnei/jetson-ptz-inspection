@@ -17,7 +17,10 @@
     if(!bbox&&result.reference_bbox?.image_sha256===hash&&boxValid(result.reference_bbox.bbox))bbox=result.reference_bbox.bbox;
     const native=imageKey(result.crop_image)&&result.crop_source_sha256===hash&&
       result.crop_image.startsWith(result.crop_sha256+'.');
-    return {image:result.image,source:native?result.crop_image:result.image,nativeCrop:!!native,
+    const face=result.reading_detail||{};
+    const tight=native&&imageKey(face.face_image)&&face.face_image.startsWith(face.face_sha256+'.')&&
+      face.face_source_crop_sha256===result.crop_sha256&&face.face_pixels_resampled===false;
+    return {image:result.image,source:tight?face.face_image:(native?result.crop_image:result.image),nativeCrop:!!native,
       bbox:bbox?bbox.slice():null,capturedAt:result.captured_at,quality:result.quality||null};
   }
   function mergeJobs(state,archive){
@@ -83,7 +86,7 @@
         (current.job.status!=='running'&&!successful(current.job,result))||
         (preview&&!successful(current.job,preview))));
       return {id,name:asset.name||id,asset,kind,failed,photo:photo(source),sourceRound:from?.number||null,
-        result:result||null,preview:preview||null,currentRound:current.number};
+        result:result||null,sourceResult:source,sourceJobId:from?.job.id||null,preview:preview||null,currentRound:current.number};
     });
     return {rounds,current,rows,assets,completed:rows.filter(r=>r.kind==='current').length,
       previews:rows.filter(r=>r.kind==='provisional').length,targets:rows.length,
@@ -94,7 +97,7 @@
     return targetIds(round.job,assets).map(id=>{
       const result=round.job.results.find(r=>r.instrument_id===id),ok=successful(round.job,result);
       return {id,name:byId.get(id)?.name||id,asset:byId.get(id),kind:ok?'current':'empty',failed:!ok,
-        photo:ok?photo(result):null,result:result||null,sourceRound:round.number,currentRound:round.number,snapshot:true};
+        photo:ok?photo(result):null,result:result||null,sourceResult:ok?result:null,sourceJobId:round.job.id,sourceRound:round.number,currentRound:round.number,snapshot:true};
     });
   }
   function cropRect(box,width,height,padding=.03){

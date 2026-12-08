@@ -4,6 +4,7 @@ No hardware default and no registry writes. IO owns fresh snapshots, image
 matching, commands and interlocks. A returned encoder angle is not evidence of
 target identity: every operational image must pass the appearance check.
 """
+from image_orientation import ORIENTATIONS
 import copy
 import hashlib
 import json
@@ -26,7 +27,7 @@ def pilot_plan(references, anchor, instrument_id):
     target = copy.deepcopy(selected[0])
     reference = target['references'][0]
     source = pose(reference['source_pose'])
-    if reference['source_kind'] != 'bounded_scan_capture' or reference['orientation'] != 'rotate180_from_raw':
+    if reference['source_kind'] != 'bounded_scan_capture' or reference['orientation'] not in ORIENTATIONS:
         raise ValueError('pilot requires an oriented bounded-scan reference')
     # Local centering can require tens of degrees when a meter is at an edge.
     # These are explicit position limits, not estimates of angular velocity.
@@ -115,7 +116,8 @@ class Teaching:
 
     def stop(self):
         try:
-            self.io.stop()
+            action=getattr(self.io,'halt',self.io.stop) if self.cancel.is_set() else self.io.stop
+            action()
         except Exception:
             self.stop_failed = True
             self.cancel.set()
@@ -127,23 +129,36 @@ class Teaching:
             try:self.stop()
             except Exception:pass
 
-    def move(self, target, phase):
+    def move(self, target, phase, transit=False):
         self.check()
-        self.io.move(pose(target), self.cancel)
+        action=self.io.move
+        if transit and self.plan.get('transit_settle_policy')=='endpoint_only_v1':
+            action=getattr(self.io,'move_transit',action)
+        started=time.monotonic()
+        self.measured('move_and_settle',action,pose(target),self.cancel)
         self.check()
-        self.event('move',phase=phase, actual=self.io.position())
+        self.event('move',phase=phase, actual=self.io.position(),transit=bool(transit),elapsed_seconds=time.monotonic()-started)
+
+    def measured(self,phase,action,*args):
+        started=time.monotonic()
+        try:return action(*args)
+        finally:
+            value=self.state.setdefault('phase_timings',{}).setdefault(phase,dict(seconds=0.,calls=0))
+            value['seconds']+=time.monotonic()-started;value['calls']+=1
 
     def travel(self, target, phase):
         target = pose(target)
         start = self.io.position()
-        count = max(1,int(math.ceil(max(abs(target[k]-start[k]) for k in ('pan','tilt'))/self.plan['max_transit_step_degrees'])))
+        fast=self.plan.get('transit_settle_policy')=='endpoint_only_v1'
+        step=min(19.5,self.plan['max_transit_step_degrees']) if fast else self.plan['max_transit_step_degrees']
+        count = max(1,int(math.ceil(max(abs(target[k]-start[k]) for k in ('pan','tilt'))/step)))
         for i in range(1,count+1):
             point = dict(target,**{k:round(start[k]+(target[k]-start[k])*i/count,1) for k in ('pan','tilt')})
-            self.move(point,phase)
+            self.move(point,phase,transit=fast and i<count)
 
     def capture(self, purpose):
         self.check()
-        frame = self.io.capture(self.root, len(self.state['captures'])+1, self.cancel)
+        frame = self.measured('capture_and_normalize',self.io.capture,self.root,len(self.state['captures'])+1,self.cancel)
         self.check()
         if frame['received_monotonic'] < self.started or time.monotonic()-frame['received_monotonic']>12:
             raise RuntimeError('stale_capture')

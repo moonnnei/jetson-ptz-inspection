@@ -8,6 +8,7 @@ from references import read_reference_image
 from ring_capture import close_pose
 from scan_capture import ISAPIScanIO
 from teaching_io import TeachingIO
+from image_orientation import ORIENTATIONS
 
 
 class CaptureRoundIO(TeachingIO):
@@ -20,6 +21,7 @@ class CaptureRoundIO(TeachingIO):
         if cancel.is_set() or self.hard_stop_failed:
             raise RuntimeError('cancelled_or_STOP_unconfirmed')
         state=self.state();validate_round(self.round_plan,state)
+        self.orientation_guard()
         if state['schedule']['enabled'] or any(j['status']=='running' for j in state['jobs']):
             raise RuntimeError('registry_became_active')
         if self.interlocks:self.interlocks()
@@ -33,7 +35,7 @@ class CaptureRoundIO(TeachingIO):
     def locate(self, reference, frame):
         if self.round_plan.get('appearance_strategy') != 'saved_pose_roi_v1':
             raise ValueError('new saved-pose matching plan is required')
-        if (reference.get('orientation') != 'rotate180_from_raw'
+        if (reference.get('orientation') not in ORIENTATIONS
                 or frame.get('orientation') != reference['orientation']):
             raise ValueError('reference and capture orientations must match')
         return self.vision(dict(action='locate_saved_pose',

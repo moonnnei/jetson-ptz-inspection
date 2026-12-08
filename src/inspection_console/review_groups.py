@@ -48,7 +48,10 @@ def review_groups(state,map_id):
     for cluster in clusters:
         def cost(c):
             f=frames[c['frame_id']];b=c['bbox'];a=assets.get(c.get('instrument_id')) or {}
-            return (0 if a.get('pose_status')=='verified' else 1,
+            # A merged leaf may be nearer the source center than its keeper.
+            # It must not hide the pending keeper from commissioning.
+            usable=c['state'] in ('pending','confirmed','human_labeled','automatic_proposal','auto_verified')
+            return (0 if usable else 1,0 if a.get('pose_status')=='verified' else 1,
                 abs((b[0]+b[2])/2.-f['width']/2.)/f['width'],-(b[2]-b[0])*(b[3]-b[1]),c['id'])
         ordered=sorted(cluster,key=cost);members=[c['id'] for c in ordered]
         rejected=any(c['state']=='rejected' for c in ordered)

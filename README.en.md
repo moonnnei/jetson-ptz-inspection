@@ -1,10 +1,14 @@
 # Jetson PTZ Inspection
 
+This fixed-site inspection system uses a Jetson TX2 and a Hikvision PTZ camera to scan a scene, detect meter faces, commission repeatable software presets, and capture and archive inspection rounds. Operators use a web console on the local network.
+
 [![Offline checks](https://github.com/moonnnei/jetson-ptz-inspection/actions/workflows/ci.yml/badge.svg)](https://github.com/moonnnei/jetson-ptz-inspection/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Historical demo](https://img.shields.io/badge/demo-v0.5.0-orange.svg)](https://github.com/moonnnei/jetson-ptz-inspection/releases/tag/v0.5.0-demo)
 
-[中文](README.md) · [Documentation](docs/README.md) · [Deployment tutorial](docs/TX2_YOLO_PTZ_TUTORIAL.md) · [Automatic registration](docs/AUTOMATIC_REGISTRATION.md) · [Preset patrol](docs/SOFTWARE_PRESET_PATROL.md)
+[中文](README.md) · [Documentation](docs/README.md) · [Device setup](docs/DEVICE_SETUP.md) · [Automatic readings](docs/AUTOMATIC_METER_READING.md)
+
+Automatic trial readings cover upright positive fan-scale A/V meters, plus experimental support for round pressure and temperature dials and the 6L2 power-factor meter. The dashboard binds each reading to its photograph and timestamp, supports manual corrections, and exports photos and structured results together. For 6L2, the result includes leading or lagging status. The new meter types have undergone offline checks and are awaiting on-device field trials. [Reading guide](docs/AUTOMATIC_METER_READING.md)
 
 **Frozen snapshot: [`freeze-2026-10-24`](https://github.com/moonnnei/jetson-ptz-inspection/releases/tag/freeze-2026-10-24).** See the [baseline and reproduction guide](docs/FROZEN_BASELINE_2026-10-24.md). This snapshot covers fixed-site meter-image collection and its dashboard. Numerical reading and super-resolution remain outside the running pipeline; the four-meter results below describe earlier physical experiments, not a new publication-time trial or the current scene inventory.
 
@@ -14,7 +18,7 @@ An experimental fixed-site meter-image inspection system using Jetson TX2 and a 
 
 The [collection dashboard](docs/RESULT_GALLERY.md) separates daily image viewing from scene setup. Meter cards stay in registry order and update individually, with a native crop viewer, zoom/pan, timestamped downloads and comparison of up to four completed rounds. Missing historical captures remain empty; browsing does not move the camera.
 
-The web console now runs scanning, native detection, overview construction and a finite commissioning queue locally on TX2. It takes fresh images at annotation-derived locations, searches a finite neighborhood, adjusts framing and zoom, selects a reference, and validates a software preset through an independent revisit. Operators add missed boxes. Numeric reading remains outside this stage; records keep `reading=null`.
+The web console runs scanning, native detection, overview construction and a finite commissioning queue locally on TX2. It searches a small area around each annotation, adjusts framing and zoom, selects a reference, and validates a software preset through an independent revisit. Once a fresh patrol image passes the identity and quality checks, the reading worker processes its crop asynchronously.
 
 ## Development status — 2026-10-24
 
@@ -76,6 +80,7 @@ The historical `v0.5.0-demo` uses stationary people as instrument proxies with t
 - `src/meter_runtime/`: native single-class meter detector and CMake entry.
 - `src/inspection_demo/`, `src/person_tracker/`: historical demo and shared capture/ISAPI code.
 - `tools/scene_mapping/`, `tools/model_export/`: scene tools and modern PC model tooling.
+- `tools/meter_reading/`: isolated OCR runtime, dial geometry and automatic reading.
 - `models/yolo26n/`: bundled general detector, origin, contract and hashes.
 
 Read [automatic registration](docs/AUTOMATIC_REGISTRATION.md), [preset patrol](docs/SOFTWARE_PRESET_PATROL.md), [SR assessment](docs/SUPER_RESOLUTION_ASSESSMENT.md), [architecture](docs/ARCHITECTURE.md), [checks](CHECKS.md) and [roadmap](docs/ROADMAP.md). Dated reports preserve earlier failures. Offline CI does not control hardware or replace physical acceptance; web logic tests do not establish browser-rendering acceptance.

@@ -8,6 +8,8 @@ from preset_patrol import publish_progress,result_for_registry
 from store import Conflict
 from test_console import RegistryFixture,png
 import test_console as console_fixtures
+from unittest.mock import patch
+from preset_patrol import PresetIO
 from test_capture_round import RoundFixture,FakeRoundIO
 from capture_round import CaptureRound
 
@@ -68,6 +70,25 @@ class GalleryStoreTests(RegistryFixture):
         with self.assertRaises(ValueError):self.store.image_path(saved['image'])
         result['evidence']['crop']='../source.png'
         with self.assertRaises(ValueError):result_for_registry(self.store,folder,result)
+
+    def test_context_crop_coordinates_are_saved_separately_from_identity_region(self):
+        key=self.asset();folder,result=self.capture_result(key)
+        result['evidence'].update(crop_bbox=[2,10,38,55],crop_policy='identity_region_with_40pct_context_v1')
+        row=result_for_registry(self.store,folder,result)
+        self.assertEqual(row['bbox'],[10,20,30,45])
+        self.assertEqual(row['crop_bbox'],[2,10,38,55])
+        self.assertEqual(row['crop_source_sha256'],row['image_sha256'])
+
+    def test_context_crop_clamps_frame_edges_without_mutating_verified_bbox(self):
+        frame=dict(bbox=[5,10,95,70],width=100,height=80)
+        before=copy.deepcopy(frame);io=object.__new__(PresetIO)
+        with patch('preset_patrol.TeachingIO.evidence',return_value={}) as save:
+            result=io.evidence(frame,self.root,'test')
+        self.assertEqual(frame,before)
+        self.assertEqual(save.call_args[0][1]['bbox'],[0,0,100,80])
+        self.assertEqual(result['crop_bbox'],[0,0,100,80])
+        self.assertEqual(result['identity_bbox'],before['bbox'])
+        self.assertFalse(result['full_face_visibility_verified'])
 
 
 class GalleryHTTPTests(RegistryFixture):

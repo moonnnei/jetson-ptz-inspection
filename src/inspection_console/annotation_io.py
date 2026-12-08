@@ -13,10 +13,10 @@ class AnnotationIO(FirstCaptureIO):
         FirstCaptureIO.__init__(self,camera,project_root,console_root,None,interlocks)
 
     def guard(self,cancel):
+        self.orientation_guard()
         if cancel.is_set() or self.hard_stop_failed:
             raise RuntimeError('cancelled_or_STOP_unconfirmed')
-        state=self.state()
-        if self.plan:validate_annotation(self.plan,state)
+        state=self.validated_state(self.plan,validate_annotation) if self.plan else self.state()
         if state['schedule']['enabled'] or any(j['status']=='running' for j in state['jobs']):
             raise RuntimeError('registry_became_active')
         if self.interlocks:self.interlocks()

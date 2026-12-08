@@ -20,8 +20,9 @@ class SceneInitialization:
         self.thread=None;self.cancel=threading.Event();self.lock=threading.RLock()
         self.deadline=None;self.stop_error=None;self.prepared=None
 
-    def status(self):
-        job=copy.deepcopy(self.store.snapshot().get('initialization'))
+    def status(self,state=None):
+        if state is None:state=self.store.snapshot()
+        job=copy.deepcopy(state.get('initialization'))
         return dict(available=self.backend is not None,active=bool(job and job['status'] in ACTIVE
                     or self.thread is not None and self.thread.is_alive()),
                     job=job,stop_error=self.stop_error,backend='TX2_local_NCNN_OpenCV' if self.backend else 'unconfigured',
@@ -175,20 +176,25 @@ class SceneInitialization:
             return
         if job['status']!='commissioning':return
         state=self.store.snapshot()
-        queue=[q for q in state.get('annotation_queue',[]) if q['map_id']==job['map_id']]
+        queue=[q for q in state.get('annotation_queue',[]) if q['map_id']==job['map_id'] and not q.get('superseded_by')]
         pending=[q for q in queue if q['state'] in ('queued','commissioning')]
         complete=len(queue)-len(pending)
         if pending:
             if job.get('completed_candidates')!=complete:self.update(job['id'],'commissioning',completed_candidates=complete)
             return
+        annotations=self.annotations.status()
+        batch=annotations.get('batch')
+        own_batch=batch and batch.get('map_id')==job['map_id']
+        if own_batch and annotations['active']:return
+        batch_complete=not own_batch or batch.get('status')=='completed'
         assets=[a for a in state['instruments'] if a['map_id']==job['map_id'] and a['enabled']]
         uncertain=sum(q['state'] in ('uncertain','interrupted') for q in queue)
         verified=sum(a['pose_status']=='verified' for a in assets)
         from capture_round import photo_reference
-        ready=(bool(assets) and verified==len(assets) and
+        ready=(batch_complete and bool(assets) and verified==len(assets) and
                Store.find(state,'maps',job['map_id']).get('motion_verified') and
                all(photo_reference(state,a)[1] is None for a in assets) and
-               not self.annotations.status()['stop_error'])
+               not annotations['stop_error'])
         status='completed' if ready and not uncertain and not job.get('deferred_candidates') else 'completed_with_uncertain'
         self.update(job['id'],status,completed_candidates=complete,verified_instruments=verified,
                     uncertain_candidates=uncertain,duplicate_candidates=sum(q['state']=='duplicate' for q in queue),
@@ -222,7 +228,7 @@ class SceneInitialization:
         if self.backend:
             from capture_review_views import motion_lease
             try:
-                with motion_lease():self.backend.camera.stop()
+                with motion_lease():getattr(self.backend.camera,'halt',self.backend.camera.stop)()
             except Exception:self.stop_error='restart_initialization_STOP_unconfirmed'
         self.annotations.stop()
         self.update(info['job']['id'],'interrupted',ready_for_patrol=False,finished_at=now())

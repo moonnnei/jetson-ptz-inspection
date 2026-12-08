@@ -57,6 +57,7 @@ class PreviewProxy:
                 detection_ms=self.nonnegative(data.get('ipc_ms')),
                 detection_sequence=self.nonnegative(data.get('processed_frames')),
                 model=data.get('model') if isinstance(data.get('model'),str) else None)
+            report['detection_rotation']=data.get('detection_rotation',rotation)
             report['message']='视频已连接' if report['available'] else '视频暂时不可用，正在重连'
         except Exception:
             # Never forward upstream errors or secret-bearing decoder diagnostics.
@@ -68,6 +69,8 @@ class PreviewProxy:
         age=status.get('detection_age_ms')
         if not status['available'] or age is None or age>3000:
             raise ValueError('fresh detection preview unavailable')
+        if status.get('detection_rotation')!=status['rotation']:
+            raise ValueError('detector direction is changing')
         with self.open('/preview.jpg') as response:
             if response.headers.get_content_type()!='image/jpeg':raise ValueError('not a JPEG')
             image=response.read(2000001)

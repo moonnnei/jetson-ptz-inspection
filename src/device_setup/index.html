@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>设备设置 · 仪表巡检</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner"><a class="brand" href="/">仪表巡检 <span>设备设置</span></a><span id="connection-status" class="badge neutral">正在连接管理服务</span></div>
+  </header>
+  <main>
+    <section class="intro">
+      <p class="eyebrow">TX2 · 设备与服务</p>
+      <h1>连接相机，开始巡检</h1>
+      <p>管理网页独立运行。配置相机后启动视频与巡检服务，再进入工作台。</p>
+      <ol class="steps"><li><b>1</b> 保存相机连接</li><li><b>2</b> 检查并启动服务</li><li><b>3</b> 打开巡检工作台</li></ol>
+    </section>
+
+    <div id="notice" class="notice neutral" role="status" aria-live="polite">正在读取当前配置…</div>
+
+    <div class="workspace">
+      <section class="panel" aria-labelledby="camera-title">
+        <div class="section-heading"><div><p class="eyebrow">连接参数</p><h2 id="camera-title">海康相机</h2></div><span id="config-status" class="small muted">等待配置</span></div>
+        <form id="camera-form" autocomplete="off">
+          <div class="form-grid">
+            <label class="wide" for="camera-host">相机 IP 或主机名<input id="camera-host" name="camera_host" type="text" placeholder="例如 192.168.1.64" maxlength="253" required spellcheck="false" autocomplete="off"><span class="help">只填地址，不包含 http://、端口或账号密码。</span></label>
+            <label for="http-port">HTTP 端口<input id="http-port" name="http_port" type="number" min="1" max="65535" step="1" required inputmode="numeric"><span class="help">用于控制云台及高清抓图。</span></label>
+            <label for="rtsp-port">RTSP 端口<input id="rtsp-port" name="rtsp_port" type="number" min="1" max="65535" step="1" required inputmode="numeric"><span class="help">按相机实际设置填写。</span></label>
+            <label class="wide" for="rtsp-path">视频流路径<input id="rtsp-path" name="rtsp_path" type="text" placeholder="/Streaming/channels/101" maxlength="256" required spellcheck="false"><span class="help">同一相机的控制和视频服务共用上方地址。</span></label>
+            <label class="wide" for="camera-user">相机用户名<input id="camera-user" name="camera_user" type="text" maxlength="64" required autocomplete="username" spellcheck="false"></label>
+          </div>
+          <div class="form-footer"><button id="save-config" type="submit" class="secondary" disabled>保存连接配置</button><p class="help">保存参数不会启动或移动相机。</p></div>
+        </form>
+        <div class="credential-section">
+          <label for="camera-password">相机密码<input id="camera-password" type="password" maxlength="256" autocomplete="current-password" placeholder="输入相机密码"></label>
+          <p id="password-status" class="help">密码仅在本次管理服务会话中保留，管理服务重启后需要重新输入。</p>
+          <div class="actions"><button id="check-camera" type="button" class="secondary" disabled>检查相机连接</button><button id="start-all" type="button" class="primary" disabled>启动全部服务</button></div>
+        </div>
+      </section>
+
+      <div class="side-column">
+        <section class="panel" aria-labelledby="services-title">
+          <div class="section-heading"><div><p class="eyebrow">运行状态</p><h2 id="services-title">服务管理</h2></div><span id="operation-indicator" class="small muted">等待状态</span></div>
+          <article class="service-card">
+            <div class="service-title"><h3>实时视频</h3><span id="preview-status" class="badge neutral">获取中</span></div>
+            <p>接收相机视频，为工作台提供实时画面。</p>
+            <div class="service-actions"><button id="start-preview" type="button" class="secondary compact" disabled>启动视频</button><button id="stop-preview" type="button" class="secondary compact" disabled>停止视频</button></div>
+          </article>
+          <article class="service-card">
+            <div class="service-title"><h3>巡检工作台</h3><span id="console-status" class="badge neutral">获取中</span></div>
+            <p>扫描建图、候选审核、逐表采集和历史查看。</p>
+            <div class="service-actions"><button id="start-console" type="button" class="secondary compact" disabled>启动工作台</button><button id="stop-console" type="button" class="secondary compact" disabled>停止工作台</button></div>
+          </article>
+          <a id="open-console" class="workbench-link" target="_blank" rel="noopener" aria-disabled="true">打开巡检工作台 <span aria-hidden="true">↗</span></a>
+          <p class="help">启动服务不自动扫描或启用周期任务。停止服务会中断正在执行的工作。</p>
+        </section>
+        <section class="panel network-panel" aria-labelledby="network-title">
+          <p class="eyebrow">当前网络</p><h2 id="network-title">TX2 访问地址</h2>
+          <ul id="network-addresses" class="address-list"><li>正在读取…</li></ul>
+          <p class="help">工作台自动使用 TX2 当前地址，无需修改网页允许地址列表。</p>
+          <p class="help">换网络后，请确保电脑、TX2 和相机可互相访问。本页配置相机连接，不修改 TX2 系统 IP、路由器或相机自身的网络设置。</p>
+        </section>
+      </div>
+    </div>
+    <footer>原有模型、场景和历史照片继续使用。更换相机位置或仪表布置后，需要重新建图。</footer>
+  </main>
+</body>
+</html>

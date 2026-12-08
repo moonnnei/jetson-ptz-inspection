@@ -21,6 +21,8 @@ class Camera:
         manager.add_password(None, self.url + '/', user, password)
         self._password_manager=manager
         self._thread_local=threading.local()
+        self._halt_lock=threading.RLock()
+        self.last_halt_result=None
 
     @property
     def opener(self):
@@ -54,6 +56,15 @@ class Camera:
 
     def stop(self):
         return self.move()
+
+    def halt(self):
+        """Cancel an absolute move and require an observed S6 three-axis hold."""
+        from ptz_stop import stop_and_hold
+        with self._halt_lock:
+            self.last_halt_result=stop_and_hold(self)
+            if not self.last_halt_result['confirmed']:
+                raise RuntimeError('absolute_PTZ_STOP_unconfirmed')
+            return self.last_halt_result
 
     def status(self):
         return self.xml('/ISAPI/PTZCtrl/channels/1/status')
